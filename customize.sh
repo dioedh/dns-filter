@@ -4,11 +4,16 @@ SKIPUNZIP=1
 
 [ "$ARCH" = "arm64" ] || abort "! 仅支持 arm64 设备，当前架构：$ARCH"
 
-unzip -o "$ZIPFILE" 'module.prop' 'action.sh' 'service.sh' 'boot.sh' 'zz-dnsfilter.sh' 'uninstall.sh' '使用说明.txt' 'bin/*' 'webroot/*' 'config.default/*' -d "$MODPATH" >/dev/null 2>&1 \
+unzip -o "$ZIPFILE" 'module.prop' 'action.sh' 'service.sh' 'boot.sh' 'zz-dnsfilter.sh' 'uninstall.sh' '使用说明.txt' 'bin/*' 'panel/*' 'config.default/*' -d "$MODPATH" >/dev/null 2>&1 \
   || abort "! 解包失败，请检查 zip 完整性"
 
+# 清掉旧的 webroot：KernelSU/APatch 见到 webroot/index.html 就会在模块卡片上
+# 生成一个 WebUI 入口，那个入口跑不了本模块的 CGI 接口（只会白屏乱码）。
+# 面板只留面具「操作」按钮这一条路，所以旧目录必须删干净。
+rm -rf "$MODPATH/webroot"
+
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-for f in action.sh service.sh boot.sh zz-dnsfilter.sh uninstall.sh bin/rulec.sh bin/panel-ttl.sh webroot/api.sh webroot/cgi-bin/api; do
+for f in action.sh service.sh boot.sh zz-dnsfilter.sh uninstall.sh bin/rulec.sh bin/panel-ttl.sh panel/api.sh panel/cgi-bin/api; do
   [ -f "$MODPATH/$f" ] && set_perm "$MODPATH/$f" 0 0 0755
 done
 

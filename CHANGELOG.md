@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.1.4
+
+**变更**
+
+- 去掉 KernelSU / APatch 上的 WebUI 入口：KSU 系管理器只要看到模块根目录有 `webroot/index.html`，就会在模块卡片上额外生成一个 WebUI 页面。那个页面跑不起本模块的 CGI 接口（`webroot/cgi-bin/api` 依赖 httpd 的 CGI，KSU WebUI 只有静态文件服务），打开只会白屏、乱码。现在把面板目录整体从 `webroot` 改名为 `panel`，KSU 扫不到该目录，入口彻底消失
+- 安装时主动清理旧版遗留的 `webroot` 目录：从旧版本升级时解包不会删旧文件，不清掉的话 KSU 仍会显示那个乱码入口
+- 面板功能不变，仍走面具「操作」按钮启动 httpd（`127.0.0.1:8099`），Magisk 与 KernelSU 一致
+
 ## v1.1.3
 
 **修复**

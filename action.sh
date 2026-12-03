@@ -52,7 +52,7 @@ else
   fi
   # 清掉可能残留的 pid 记录，避免下次误判
   rm -f "$RUN/httpd.pid"
-  $BB httpd -p 127.0.0.1:$PORT -h "$MODDIR/webroot" >/dev/null 2>&1 &
+  $BB httpd -p 127.0.0.1:$PORT -h "$MODDIR/panel" >/dev/null 2>&1 &
   echo $! > "$RUN/httpd.pid"
   sleep 1
   if probe_panel; then
