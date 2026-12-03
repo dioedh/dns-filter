@@ -1,0 +1,17 @@
+# 运行时与打包产物
+dist/
+log/
+run/
+rules/
+config/
+*.zip
+
+# 本地测试与诊断脚本，不进仓库
+tools/
+*.tmp
+*.log
+*.bak
+
+# Windows
+Thumbs.db
+desktop.ini

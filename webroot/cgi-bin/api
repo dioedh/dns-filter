@@ -1,0 +1,55 @@
+#!/system/bin/sh
+# Delete& DNS Filter - CGI 入口（busybox httpd 调用）
+# 请求体：第一行 action，其后每行一个 base64 参数
+# 输出：Content-Type 头 + 单行 JSON
+
+export PATH=/system/bin:/system/xbin:/data/adb/magisk:$PATH
+MOD=/data/adb/modules/dns-filter
+DATA=/data/adb/dns-filter
+BB=/data/adb/magisk/busybox
+[ -x "$BB" ] || BB=busybox
+
+emit_deny() {
+  printf 'Status: 403 Forbidden\r\n'
+  printf 'Content-Type: application/json; charset=utf-8\r\n'
+  printf 'Cache-Control: no-store\r\n'
+  printf 'Connection: close\r\n\r\n'
+  printf '{"ok":false,"msg":"%s"}\n' "$1"
+  exit 0
+}
+
+# 来源校验：只接受本面板页面发起的请求（防跨站伪造）
+REF="${HTTP_REFERER:-}${HTTP_ORIGIN:-}"
+case "$REF" in
+  *127.0.0.1:8099*|*localhost:8099*) ;;
+  *) emit_deny "forbidden" ;;
+esac
+
+# 只接受 POST
+[ "${REQUEST_METHOD:-GET}" = "POST" ] || emit_deny "method not allowed"
+
+BODY=$(head -c 65536)
+ACT=$(printf '%s\n' "$BODY" | sed -n '1p' | tr -d '\r')
+L2=$(printf '%s\n' "$BODY" | sed -n '2p' | tr -d '\r')
+L3=$(printf '%s\n' "$BODY" | sed -n '3p' | tr -d '\r')
+L4=$(printf '%s\n' "$BODY" | sed -n '4p' | tr -d '\r')
+
+dcd() { [ -n "$1" ] && printf '%s' "$1" | $BB base64 -d 2>/dev/null; }
+
+P1=$(dcd "$L2")
+P2=$(dcd "$L3")
+P3=$(dcd "$L4")
+
+# action 白名单（不给任意命令执行留口子）
+case "$ACT" in
+  status|sub.list|sub.add|sub.del|sub.toggle|sub.test|apply|update|job.status|\
+  manual.get|whitelist.get|upstream.get|blob.begin|blob.add|blob.save|blob.cancel|\
+  config.get|config.set|log.tail|version) ;;
+  *) emit_deny "unknown action" ;;
+esac
+
+printf 'Content-Type: application/json; charset=utf-8\r\n'
+printf 'Cache-Control: no-store\r\n'
+printf 'Connection: close\r\n\r\n'
+
+exec sh "$MOD/webroot/api.sh" "$ACT" "$P1" "$P2" "$P3"

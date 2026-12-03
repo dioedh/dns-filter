@@ -1,0 +1,666 @@
+#!/system/bin/sh
+# Delete& DNS Filter - 启动与守护
+# 要点：冲突只读探测 + 自动让路；nft 优先/iptables 回退；只加自己的链，追加到链尾不抢位置
+
+case "$0" in
+  */*) MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd);;
+  *)   MODDIR=$(pwd);;
+esac
+[ -f "$MODDIR/service.sh" ] || MODDIR=/data/adb/modules/dns-filter
+DATA=/data/adb/dns-filter
+CONF_SRC=$DATA/config/config.yaml.tpl
+CONF_RUN=$DATA/run/config.runtime.yaml
+LOG=$DATA/log/dns-filter.log
+STATE=$DATA/run/state.json
+MAXLOG=2097152
+
+mkdir -p "$DATA/run" "$DATA/log" "$DATA/rules"
+chmod 700 "$DATA/run" 2>/dev/null
+
+# ---------- 基础 ----------
+log() {
+  if [ -f "$LOG" ]; then
+    SZ=$(stat -c %s "$LOG" 2>/dev/null)
+    [ -n "$SZ" ] && [ "$SZ" -gt "$MAXLOG" ] && mv -f "$LOG" "$LOG.1"
+  fi
+  echo "$(date '+%Y-%m-%d %H:%M:%S') [${SELFPID:-$$}] $*" >> "$LOG"
+}
+
+load_switches() {
+  HIJACK_ENABLE=1; ENABLE_V6_HIJACK=1; ENABLE_DOH_BLOCK=0
+  ENABLE_QUERY_LOG=0; SUB_UPDATE_HOURS=6; FORCE_TAKEOVER=0; AUTO_TAKEOVER=1; CHAIN_UPSTREAM=1; CACHE_SIZE=65536
+  SUB_AUTO_UPDATE=1; WL_ENABLE=1; BL_ENABLE=1
+  _F="$DATA/config/switches.conf"
+  [ -f "$_F" ] && . "$_F"
+  # 关键开关自我校正：本模块定位是常开串联。
+  # 旧模板/面板误写会把 HIJACK_ENABLE 或 AUTO_TAKEOVER 写成 0，导致整场不拦截，启动时纠正回来。
+  if [ -f "$_F" ]; then
+    for _kv in HIJACK_ENABLE=1 AUTO_TAKEOVER=1 CHAIN_UPSTREAM=1; do
+      _k=${_kv%%=*}; _v=${_kv#*=}
+      if grep -q "^$_k=" "$_F" 2>/dev/null; then
+        [ "$(grep -m1 "^$_k=" "$_F" | cut -d= -f2 | tr -d '\r ')" = "$_v" ] || \
+          sed -i "s|^$_k=.*|$_k=$_v|" "$_F" 2>/dev/null
+      else
+        echo "$_k=$_v" >> "$_F"
+      fi
+    done
+  fi
+  HIJACK_ENABLE=1; AUTO_TAKEOVER=1; CHAIN_UPSTREAM=1
+}
+
+# ---------- 冲突探测（只读，绝不动别家） ----------
+detect_dns_owner() {
+  ss -lunp 2>/dev/null | grep -E '[:.]53[[:space:]]' | head -n 1 \
+    | sed -n 's/.*users:((\"\([^\"]*\)\",pid=\([0-9]*\).*/\1 \2/p'
+}
+
+# 已有别家把 udp/53 重定向走（含子链），返回命中的规则行
+detect_dns_hijack_conflict() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  iptables -t nat -S 2>/dev/null | grep 'dport 53' \
+    | grep -E '\-j (REDIRECT|DNAT)' | grep -v 'DNSFILTER' \
+    | grep -v -- '--to-ports 5353' | head -n 1
+}
+
+# 别家把 53 转发到的端口（用于串联：先过我们的广告拦截，再交给它）
+detect_chain_port() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  iptables -t nat -S 2>/dev/null | grep 'dport 53' \
+    | grep -v 'DNSFILTER' | grep -v -- '--to-ports 5353' \
+    | grep -o -- '--to-ports [0-9]\{1,\}' \
+    | head -n 1 | sed 's/.* //'
+}
+
+# 别家做 53 跳转所在的自定义链名（如 netd 的 sla_lte_dns_dnat）。
+# 必须排除 -A OUTPUT 行：gdirect 之类直接在 OUTPUT 里写 tcp→15353，
+# 若把 OUTPUT 当成"可串联链"会退回兜底自建链，反而抢走 OUTPUT 首位。
+# 找不到自定义链返回空（此时才允许建自建链兜底）。
+detect_hijack_chain() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  iptables -t nat -S 2>/dev/null | grep 'dport 53' \
+    | grep -E '\-j (REDIRECT|DNAT)' | grep -v 'DNSFILTER' \
+    | grep -v -- '--to-ports 5353' | grep -v '^-A OUTPUT ' \
+    | head -n 1 \
+    | sed -n 's/^-A \([^ ]\{1,\}\) .*/\1/p'
+}
+
+# 可串联的上游：该端口本机确实有 DNS 服务在监听，且不是自己。
+# gdirect 实测 tcp/udp 都监听 15353，但只有 tcp 会正常回 DNS 报文，
+# 故探活与上游都走 tcp，避免 udp 探活误判"不可用"而丢掉串联。
+chain_upstream() {
+  P=$(detect_chain_port)
+  [ -z "$P" ] && return 0
+  [ "$P" = "5353" ] && return 0
+  ss -ltnp 2>/dev/null | grep -q ":$P " || ss -lunp 2>/dev/null | grep -q ":$P " || return 0
+  if probe_chain_port "$P"; then
+    echo "tcp://127.0.0.1:$P"
+  else
+    log "串联探测失败：127.0.0.1:$P 无回包，跳过串联（避免全链路断）"
+    return 0
+  fi
+}
+
+# 探活：向本机某 TCP DNS 端口发一个带 2 字节长度前缀的 A 查询，回包 >20 字节才算可用
+probe_chain_port() {
+  PP=$1
+  B=/data/adb/magisk/busybox; [ -x "$B" ] || B=busybox
+  QF="$DATA/run/probe.q"; RF="$DATA/run/probe.r"
+  printf '\000\035\022\064\001\000\000\001\000\000\000\000\000\000\003www\005baidu\003com\000\000\001\000\001' > "$QF"
+  timeout 6 "$B" nc -w 3 127.0.0.1 "$PP" < "$QF" > "$RF" 2>/dev/null
+  SZ=$(wc -c < "$RF" 2>/dev/null)
+  rm -f "$QF" "$RF"
+  [ "${SZ:-0}" -gt 20 ]
+}
+
+# 健康探测：向本机 UDP 5353 发真实 A 查询，回包长度正常且 rcode 为 NOERROR/NXDOMAIN 才算应答
+# 进程活着但不应答（上游全挂/卡死）时必须能发现，否则劫持还在就等于全机断网
+probe_local() {
+  N=/system/bin/nc; [ -x "$N" ] || N=nc
+  QF="$DATA/run/hq.q"; RF="$DATA/run/hr.r"
+  printf '\022\064\001\000\000\001\000\000\000\000\000\000\003www\005baidu\003com\000\000\001\000\001' > "$QF"
+  # UDP 必须保持 stdin 打开，否则 nc 收到 EOF 立即退出收不到回包；busybox 的 nc -u 有缺陷，用 toybox
+  ( cat "$QF"; sleep 1 ) | timeout 3 "$N" -u 127.0.0.1 5353 > "$RF" 2>/dev/null
+  SZ=$(wc -c < "$RF" 2>/dev/null)
+  RC=$(od -An -tx1 -N4 "$RF" 2>/dev/null | tr -d ' \n' | cut -c7-8)
+  rm -f "$QF" "$RF"
+  [ "${SZ:-0}" -gt 20 ] || return 1
+  # rcode = flags 低 4 位：0=NOERROR 3=NXDOMAIN 视为正常应答，2=SERVFAIL/5=REFUSED 视为故障
+  LOW=$(( 0x${RC:-ff} & 15 ))
+  [ "$LOW" -eq 0 ] || [ "$LOW" -eq 3 ]
+}
+
+# ---------- 防火墙后端 ----------
+FW=""
+fw_detect() {
+  if command -v nft >/dev/null 2>&1; then FW=nft
+  elif command -v iptables >/dev/null 2>&1; then FW=iptables
+  else FW=none; fi
+}
+
+fw_clean() {
+  case "$FW" in
+    nft)
+      nft delete table inet dnsfilter 2>/dev/null
+      nft delete table inet dnsfilter_f 2>/dev/null
+      ;;
+    iptables)
+      iptables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER 2>/dev/null
+      iptables -t nat -F DNSFILTER 2>/dev/null
+      iptables -t nat -X DNSFILTER 2>/dev/null
+      # 清掉插在别家链里的自己那两条（别家规则不动）
+      for ch in $(iptables -t nat -S 2>/dev/null | sed -n 's/^-N \([^ ]\{1,\}\)$/\1/p'); do
+        while iptables -t nat -C "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
+          iptables -t nat -D "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
+        done
+        while iptables -t nat -C "$ch" -m owner --uid-owner 0 -j ACCEPT >/dev/null 2>&1; do
+          iptables -t nat -D "$ch" -m owner --uid-owner 0 -j ACCEPT 2>/dev/null || break
+        done
+        while iptables -t nat -C "$ch" -p tcp --dport 53 -j RETURN >/dev/null 2>&1; do
+          iptables -t nat -D "$ch" -p tcp --dport 53 -j RETURN 2>/dev/null || break
+        done
+      done
+      if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER6 2>/dev/null
+        ip6tables -t nat -F DNSFILTER6 2>/dev/null
+        ip6tables -t nat -X DNSFILTER6 2>/dev/null
+      fi
+      iptables -t filter -D OUTPUT -j DNSFILTER_F 2>/dev/null
+      iptables -t filter -F DNSFILTER_F 2>/dev/null
+      iptables -t filter -X DNSFILTER_F 2>/dev/null
+      ;;
+  esac
+}
+
+fw_active() {
+  case "$FW" in
+    nft) nft list table inet dnsfilter >/dev/null 2>&1 ;;
+    iptables)
+      # 规则可能插在别家链首，OUTPUT 里不一定有 -j DNSFILTER；遍历 OUTPUT 及所有跳转链找自有规则
+      for _c in OUTPUT $(iptables -t nat -S OUTPUT 2>/dev/null | sed -n 's/.*-j \([A-Za-z0-9_-][A-Za-z0-9_-]*\).*/\1/p'); do
+        iptables -t nat -C "$_c" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 && return 0
+      done
+      return 1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 清掉所有别家链里属于自己的规则（换网络后旧链残留会导致双份）
+cleanup_own_rules() {
+  for ch in $(iptables -t nat -S 2>/dev/null | sed -n 's/^-N \([^ ]\{1,\}\)$/\1/p'); do
+    case "$ch" in DNSFILTER|DNSFILTER_F) continue ;; esac
+    while iptables -t nat -C "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
+      iptables -t nat -D "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
+    done
+    while iptables -t nat -C "$ch" -p tcp --dport 53 -j RETURN >/dev/null 2>&1; do
+      iptables -t nat -D "$ch" -p tcp --dport 53 -j RETURN 2>/dev/null || break
+    done
+  done
+}
+
+load_hijack() {
+  if [ "$HIJACK_ENABLE" != "1" ]; then
+    # 让路或关闭时必须撤掉自己的规则，避免状态与实际不符
+    fw_clean
+    log "劫持未启用（${CONFLICT:-开关关闭}），已清理自有规则"
+    return 0
+  fi
+  [ "$FW" = "iptables" ] && cleanup_own_rules
+  case "$FW" in
+    nft)
+      NF=$DATA/run/dnsfilter.nft
+      {
+        echo "table inet dnsfilter {"
+        echo "  chain out {"
+        echo "    type nat hook output priority -150; policy accept;"
+        echo "    meta l4proto udp ip daddr != 127.0.0.1 udp dport 53 redirect to :5353"
+        [ "$ENABLE_V6_HIJACK" = "1" ] && \
+        echo "    meta l4proto udp ip6 daddr != ::1 udp dport 53 redirect to :5353"
+        echo "  }"
+        echo "}"
+      } > "$NF"
+      nft delete table inet dnsfilter 2>/dev/null
+      nft -f "$NF" 2>>"$LOG" || { log "nft 加载失败"; return 1; }
+      log "nft 劫持已加载 v4=1 v6=$ENABLE_V6_HIJACK"
+      ;;
+    iptables)
+      # 只保留一份规则：能串联就别家链，绝不再建自建链，避免 OUTPUT 首位与别家链双份命中。
+      CH=$(detect_hijack_chain)
+      if [ -n "$CH" ] && [ "$CH" != "OUTPUT" ]; then
+        # 串联模式：先拆掉历史遗留的自建链（旧版本会重复建，导致规则双份）
+        while iptables -t nat -C OUTPUT -p udp --dport 53 -j DNSFILTER >/dev/null 2>&1; do
+          iptables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER 2>/dev/null || break
+        done
+        iptables -t nat -F DNSFILTER 2>/dev/null
+        iptables -t nat -X DNSFILTER 2>/dev/null
+        # 插别家链首：udp 53 转 5353 先过拦截，tcp 53 放行（只插自己两条，不改不删别家规则）
+        while iptables -t nat -C "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
+          iptables -t nat -D "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
+        done
+        while iptables -t nat -C "$CH" -m owner --uid-owner 0 -j ACCEPT >/dev/null 2>&1; do
+          iptables -t nat -D "$CH" -m owner --uid-owner 0 -j ACCEPT 2>/dev/null || break
+        done
+        while iptables -t nat -C "$CH" -p tcp --dport 53 -j RETURN >/dev/null 2>&1; do
+          iptables -t nat -D "$CH" -p tcp --dport 53 -j RETURN 2>/dev/null || break
+        done
+        iptables -t nat -I "$CH" 1 -p tcp --dport 53 -j RETURN 2>/dev/null
+        iptables -t nat -I "$CH" 1 -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+        log "已在 $CH 链首串联（udp 53→5353，tcp 53 放行），未建自建链、无双份"
+      else
+        # 兜底：没有可串联的别家链，才建自建链（追加链尾给别家让路）
+        iptables -t nat -N DNSFILTER 2>/dev/null
+        iptables -t nat -F DNSFILTER 2>/dev/null
+        # 只放行去回环地址的查询（本机服务互访），其余 53 一律跳 5353。
+        # 注意：不能按 uid 0 放行——Android 的 netd 本身以 root 运行，
+        # 放行 root 等于放行全部系统解析，广告拦截会整体失效。
+        iptables -t nat -A DNSFILTER -d 127.0.0.0/8 -j RETURN
+        iptables -t nat -A DNSFILTER -p tcp --dport 53 -j RETURN
+        iptables -t nat -A DNSFILTER -p udp --dport 53 -j REDIRECT --to-ports 5353
+        while iptables -t nat -C OUTPUT -p udp --dport 53 -j DNSFILTER >/dev/null 2>&1; do
+          iptables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER 2>/dev/null || break
+        done
+        if [ "$AUTO_TAKEOVER" = "1" ] || [ "$FORCE_TAKEOVER" = "1" ]; then
+          iptables -t nat -I OUTPUT 1 -p udp --dport 53 -j DNSFILTER
+        else
+          iptables -t nat -A OUTPUT -p udp --dport 53 -j DNSFILTER
+        fi
+        log "无可串联链，已建自建链 DNSFILTER 并挂 OUTPUT（单份）"
+      fi
+      if [ "$ENABLE_V6_HIJACK" = "1" ] && command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -t nat -N DNSFILTER6 2>/dev/null
+        ip6tables -t nat -A DNSFILTER6 -d ::1 -j RETURN
+        ip6tables -t nat -A DNSFILTER6 -p udp --dport 53 -j REDIRECT --to-ports 5353
+        if [ "$AUTO_TAKEOVER" = "1" ] || [ "$FORCE_TAKEOVER" = "1" ]; then
+          while ip6tables -t nat -C OUTPUT -p udp --dport 53 -j DNSFILTER6 >/dev/null 2>&1; do
+            ip6tables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER6 2>/dev/null || break
+          done
+          ip6tables -t nat -I OUTPUT 1 -p udp --dport 53 -j DNSFILTER6
+        else
+          ip6tables -t nat -C OUTPUT -p udp --dport 53 -j DNSFILTER6 >/dev/null 2>&1 || \
+            ip6tables -t nat -A OUTPUT -p udp --dport 53 -j DNSFILTER6
+        fi
+      fi
+      log "iptables 劫持已加载 v4=1 v6=$ENABLE_V6_HIJACK（含 root/回环放行，防自环）"
+      ;;
+    *)
+      log "无可用防火墙后端，跳过劫持"
+      return 1
+      ;;
+  esac
+
+  if [ "$ENABLE_DOH_BLOCK" = "1" ]; then
+    if [ "$FW" = "nft" ]; then
+      NF2=$DATA/run/dnsfilter_f.nft
+      {
+        echo "table inet dnsfilter_f {"
+        echo "  chain out {"
+        echo "    type filter hook output priority 0; policy accept;"
+        echo "    meta l4proto tcp tcp dport 853 reject with tcp reset"
+        echo "  }"
+        echo "}"
+      } > "$NF2"
+      nft delete table inet dnsfilter_f 2>/dev/null
+      nft -f "$NF2" 2>>"$LOG" && log "DoT(853) 拦截已启用"
+    else
+      iptables -t filter -N DNSFILTER_F 2>/dev/null
+      iptables -t filter -A DNSFILTER_F -p tcp --dport 853 -j REJECT
+      iptables -t filter -C OUTPUT -j DNSFILTER_F >/dev/null 2>&1 || \
+        iptables -t filter -A OUTPUT -j DNSFILTER_F
+      log "DoT(853) 拦截已启用"
+    fi
+  fi
+}
+
+# ---------- 跟随系统 DNS ----------
+# 从当前活动网络读取下发的 DNS（仅取 IPv4，避免 %zone 链路本地地址）
+detect_sys_dns() {
+  # 逐个网络块收集，跳过空 DnsAddresses（IMS 等网络常为空），取前两个可用 IPv4
+  dumpsys connectivity 2>/dev/null \
+    | grep -o 'DnsAddresses: \[[^]]*\]' \
+    | sed 's/DnsAddresses: \[//;s/\]//' | tr ',' '\n' \
+    | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s|^/||;s/%[A-Za-z0-9_.-]*$//' \
+    | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' \
+    | grep -v '^127\.' | uniq | head -n 2
+}
+
+# 上游是否配置为跟随系统
+upstream_is_system() {
+  grep -qE '^[[:space:]]*system[[:space:]]*$' "$DATA/config/upstream.txt" 2>/dev/null
+}
+
+# 网络切换（换 WiFi / 切移动数据）后自动更新上游
+check_upstream_change() {
+  upstream_is_system || return 0
+  NEW=$(detect_sys_dns | tr '\n' ' ')
+  # 取不到（断网 / 切换瞬间）不动，等下一轮
+  [ -z "$NEW" ] && return 0
+  OLD=$(cat "$DATA/run/upstream.sig" 2>/dev/null)
+  [ "$NEW" = "$OLD" ] && return 0
+  log "网络 DNS 变化：'${OLD}' -> '${NEW}'，重建上游并重载"
+  echo "$NEW" > "$DATA/run/upstream.sig"
+  stop_mosdns
+  sleep 1
+  if start_mosdns; then
+    [ "$HIJACK_ENABLE" = "1" ] && load_hijack
+    log "上游已切换为新网络 DNS"
+  else
+    log "切换后 mosdns 启动失败"
+  fi
+}
+
+# 订阅自动更新：到期才拉取（SUB_AUTO_UPDATE=1 且距上次编译超过 SUB_UPDATE_HOURS 小时）
+check_sub_update() {
+  [ "$SUB_AUTO_UPDATE" = "1" ] || return 0
+  H=${SUB_UPDATE_HOURS:-6}
+  case "$H" in ''|*[!0-9]*) H=6 ;; esac
+  [ "$H" -lt 1 ] && H=1
+  [ "$H" -gt 720 ] && H=720
+  NOW=$(date +%s 2>/dev/null)
+  [ -n "$NOW" ] || return 0
+  LAST=0
+  [ -f "$DATA/rules/block.txt" ] && LAST=$(stat -c %Y "$DATA/rules/block.txt" 2>/dev/null)
+  LAST=${LAST:-0}
+  [ $((NOW - LAST)) -ge $((H * 3600)) ] || return 0
+  [ -f "$DATA/run/subupdate.lock" ] && return 0
+  : > "$DATA/run/subupdate.lock"
+  log "订阅自动更新：距上次 $(((NOW - LAST) / 3600)) 小时（周期 ${H}h），开始拉取"
+  (
+    sh "$MODDIR/bin/rulec.sh" --apply >/dev/null 2>&1
+    rm -f "$DATA/run/subupdate.lock"
+    log "订阅自动更新完成，拦截规则 $(grep -c '' "$DATA/rules/block.txt" 2>/dev/null) 条"
+  ) &
+}
+
+# ---------- mosdns ----------
+build_conf() {
+  [ -f "$CONF_SRC" ] || { log "缺少配置模板 $CONF_SRC"; return 1; }
+  [ -f "$DATA/rules/block.txt" ] || : > "$DATA/rules/block.txt"
+  [ -f "$DATA/rules/whitelist.txt" ] || : > "$DATA/rules/whitelist.txt"
+
+  # 收集上游（最多 4 个）。一律要求 IP 形式或显式协议，避免解析上游域名形成循环
+  UL=""
+  CNT=0
+  # 串联别家 DNS 服务（默认关闭：实测 gdirect 不回应本机转发，开启会解析全断）
+  CHAIN_UP=""
+  [ "$CHAIN_UPSTREAM" = "1" ] && CHAIN_UP=$(chain_upstream)
+  if [ -n "$CHAIN_UP" ]; then
+    UL="$UL        - addr: \"$CHAIN_UP\"
+"
+    CNT=$((CNT+1))
+    log "串联既有 DNS 服务：$CHAIN_UP"
+  fi
+  # 跟随系统：从当前活动网络读取下发的 DNS
+  SYSALL=""
+  if [ -f "$DATA/config/upstream.txt" ]; then
+    while IFS= read -r L; do
+      L=$(printf '%s' "$L" | tr -d '\r ')
+      [ -z "$L" ] && continue
+      case "$L" in \#*) continue ;; esac
+      # system 关键字：展开为当前网络下发的 DNS
+      if [ "$L" = "system" ]; then
+        SYS=$(detect_sys_dns)
+        if [ -z "$SYS" ]; then
+          log "未取到系统 DNS，回退默认上游"
+        else
+          for ip in $SYS; do
+            UL="$UL        - addr: \"tcp://$ip:53\"
+"
+            SYSALL="$SYSALL$ip "
+            CNT=$((CNT+1))
+            log "跟随系统 DNS（TCP 上游）：$ip"
+            [ "$CNT" -ge 4 ] && break
+          done
+          [ "$CNT" -ge 4 ] && break
+        fi
+        continue
+      fi
+      case "$L" in
+        http://*|https://*|tls://*|quic://*|udp://*|tcp://*) ;;
+        *) case "$L" in *:*) L="tcp://$L" ;; *) L="tcp://$L:53" ;; esac ;;
+      esac
+      UL="$UL        - addr: \"$L\"
+"
+      CNT=$((CNT+1))
+      [ "$CNT" -ge 4 ] && break
+    done < "$DATA/config/upstream.txt"
+  fi
+  if [ -z "$UL" ]; then
+    UL='        - addr: "https://223.5.5.5/dns-query"
+        - addr: "udp://119.29.29.29"
+'
+    CNT=2
+  fi
+
+  LVL="warn"
+  [ "$ENABLE_QUERY_LOG" = "1" ] && LVL="info"
+
+  # 多行占位用逐行输出替换（设备无 awk，且 sed 不便插入多行）
+  while IFS= read -r LINE; do
+    case "$LINE" in
+      *__UPSTREAM_LIST__*) printf '%s\n' "$UL" ;;
+      *) printf '%s\n' "$LINE" ;;
+    esac
+  done < "$CONF_SRC" | sed -e "s|__LEVEL__|$LVL|g" -e "s|__CONC__|$CNT|g" -e "s|__CACHE_SIZE__|${CACHE_SIZE:-65536}|g" > "$CONF_RUN"
+  # 记录当前生效的系统 DNS 指纹，供网络切换检测比对
+  upstream_is_system && echo "$SYSALL" > "$DATA/run/upstream.sig"
+  log "上游配置：$CNT 个"
+}
+
+start_mosdns() {
+  [ -x "$MODDIR/bin/mosdns" ] || { log "bin/mosdns 不可执行"; return 1; }
+  # 已有健康实例则复用，避免无谓重启（热加载/接管场景）
+  MP=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
+  if [ -n "$MP" ] && kill -0 "$MP" 2>/dev/null && ss -lun 2>/dev/null | grep -q '127.0.0.1:5353'; then
+    log "mosdns 健康，复用 pid=$MP"
+    return 0
+  fi
+  # 唯一实例：清掉一切残留 mosdns（含旧看门狗启动的），避免 5353 双监听
+  for p in $(pidof mosdns 2>/dev/null); do
+    [ "$p" = "$SELFPID" ] && continue
+    _pc=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+    case "$_pc" in *dns-filter/bin/mosdns*) kill "$p" 2>/dev/null ;; esac
+  done
+  rm -f "$DATA/run/mosdns.pid"
+  sleep 1
+  build_conf || return 1
+  "$MODDIR/bin/mosdns" start -c "$CONF_RUN" -d "$DATA/run" >/dev/null 2>&1 &
+  echo $! > "$DATA/run/mosdns.pid"
+  # 给二进制足够启动时间，避免误判失败
+  i=0
+  while [ $i -lt 8 ]; do
+    sleep 1
+    PID=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+      if ss -lun 2>/dev/null | grep -q ':5353'; then
+        log "mosdns 已启动 pid=$PID"
+        return 0
+      fi
+    else
+      log "mosdns 进程已退出"
+      return 1
+    fi
+    i=$((i+1))
+  done
+  log "mosdns 未在 8s 内监听 5353"
+  return 1
+}
+
+stop_mosdns() {
+  PID=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
+  [ -n "$PID" ] && kill "$PID" 2>/dev/null
+  for p in $(pidof mosdns 2>/dev/null); do
+    [ "$p" = "$SELFPID" ] && continue
+    _pc=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+    case "$_pc" in *dns-filter/bin/mosdns*) kill "$p" 2>/dev/null ;; esac
+  done
+  rm -f "$DATA/run/mosdns.pid"
+}
+
+write_state() {
+  MOS=0
+  PID=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
+  [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && MOS=1
+  HJ=0
+  fw_active && HJ=1
+  cat > "$STATE" <<EOF
+{"mosdns":$MOS,"hijack":$HJ,"v6":$ENABLE_V6_HIJACK,"fw":"$FW","conflict":"$CONFLICT","updated":"$(date '+%Y-%m-%d %H:%M:%S')"}
+EOF
+}
+
+# ---------- 主流程 ----------
+main() {
+  # main 在子 shell 中运行，$$ 是外层父 shell，必须取真实 pid。
+  # 不能用 $(readlink /proc/self)：命令替换会 fork 临时进程，/proc/self 指向它，记下的 pid 恒错。
+  # 用内建 read 在当前 shell 打开 /proc/self/stat，第一列才是本进程 pid。
+  read -r SELFPID _ < /proc/self/stat 2>/dev/null
+  [ -z "$SELFPID" ] && SELFPID=$$
+  # 诊断：被信号杀死时留证（正常不该出现）
+  trap 'log "看门狗收到 TERM(pid=$SELFPID)"; exit 0' TERM
+  trap 'log "看门狗收到 HUP(pid=$SELFPID)"; exit 0' HUP
+  trap 'log "看门狗收到 INT(pid=$SELFPID)"; exit 0' INT
+  load_switches
+  fw_detect
+
+  # 单例守卫：已有存活看门狗才退出；否则即使 mosdns 在跑也接管（补看门狗），避免孤儿进程
+  WPID=$(cat "$DATA/run/watchdog.pid" 2>/dev/null)
+  if [ -n "$WPID" ] && [ "$WPID" != "$SELFPID" ] && kill -0 "$WPID" 2>/dev/null; then
+    WCMD=$(tr '\0' ' ' < "/proc/$WPID/cmdline" 2>/dev/null)
+    case "$WCMD" in
+      *dns-filter/service.sh*)
+        log "看门狗已在运行 pid=$WPID，本实例退出"
+        exit 0;;
+    esac
+  fi
+
+  # 5353 上已有本模块 mosdns：接管，补写 pid 文件，交给 start_mosdns 复用
+  P5353=$(ss -lunp 2>/dev/null | grep '127.0.0.1:5353' | sed -n 's/.*pid=\([0-9]\{1,\}\).*/\1/p' | head -n1)
+  if [ -n "$P5353" ]; then
+    C5353=$(tr '\0' ' ' < "/proc/$P5353/cmdline" 2>/dev/null)
+    case "$C5353" in
+      *dns-filter/bin/mosdns*) echo "$P5353" > "$DATA/run/mosdns.pid" ;;
+    esac
+  fi
+
+  # 开机时 Wi-Fi/移动数据往往还没就绪：最多等 120 秒，
+  # 取到系统下发的 DNS 或外网可达即继续，不等死。
+  i=0
+  while [ $i -lt 40 ]; do
+    [ -n "$(detect_sys_dns 2>/dev/null)" ] && break
+    ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1 && break
+    sleep 3
+    i=$((i+1))
+  done
+  log "启动流程：fw=$FW，等网 ${i} 轮"
+
+  CONFLICT=""
+  OWNER=$(detect_dns_owner)
+  if [ -n "$OWNER" ]; then
+    ONAME=${OWNER% *}
+    OPID=${OWNER#* }
+    MYPID=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
+    if [ "$OPID" != "$MYPID" ]; then
+      CONFLICT="$ONAME"
+      if [ "$AUTO_TAKEOVER" = "1" ]; then
+        log "检测到 $ONAME(pid=$OPID) 占用 53，自动接管（其服务作为串联上游）"
+      else
+        HIJACK_ENABLE=0
+        log "检测到 $ONAME(pid=$OPID) 占用 DNS，让路不劫持"
+      fi
+    fi
+  fi
+
+  # 别家已在 nat OUTPUT 劫持 udp/53（如重定向到自己的端口）
+  DUP=$(detect_dns_hijack_conflict)
+  if [ -n "$DUP" ]; then
+    CONFLICT="existing-dns-hijack"
+    if [ "$AUTO_TAKEOVER" = "1" ]; then
+      log "已有 DNS 劫持规则，自动接管并串联：$DUP"
+    elif [ "$FORCE_TAKEOVER" != "1" ]; then
+      HIJACK_ENABLE=0
+      log "已有 DNS 劫持规则，让路不接管：$DUP"
+    fi
+  fi
+
+  if start_mosdns; then
+    load_hijack
+  else
+    # 服务起不来绝不劫持，否则 DNS 指向空端口直接断网
+    HIJACK_ENABLE=0
+    fw_clean
+    log "mosdns 未启动，跳过劫持以防断网"
+  fi
+  write_state
+
+  # 首次规则编译（后台）
+  if [ ! -s "$DATA/rules/block.txt" ] && [ -x "$MODDIR/bin/rulec.sh" ]; then
+    ( sh "$MODDIR/bin/rulec.sh" --apply >/dev/null 2>&1 ) &
+  fi
+
+  echo "$SELFPID" > "$DATA/run/watchdog.pid"
+  LOOP=0
+  BAD=0        # 连续无应答次数
+  FOOPEN=0     # 1 = 已因 DNS 假死临时摘掉劫持
+  PID_LAST=""  # 上轮 mosdns pid，变化即视为重载/重启
+  while [ -f "$MODDIR/service.sh" ]; do
+    sleep 5
+    LOOP=$((LOOP+1))
+    # 每 60 秒检查一次网络下发的 DNS 是否变化（换 WiFi / 切移动数据）
+    if [ $((LOOP % 12)) -eq 0 ]; then
+      check_upstream_change
+      check_sub_update
+    fi
+    # pid 变化（rulec 重载/正常重启）时重置计数，避免重载窗口被误判成故障
+    PID_NOW=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
+    if [ "$PID_NOW" != "$PID_LAST" ]; then
+      BAD=0
+      PID_LAST=$PID_NOW
+    fi
+    # 每轮探一次：本机 5353 是否真的能应答（进程假死时劫持必须摘掉，否则全机断网）
+    if [ "$HIJACK_ENABLE" = "1" ] && [ "$FW" != "none" ] && [ -n "$PID_NOW" ] && kill -0 "$PID_NOW" 2>/dev/null; then
+      if probe_local; then
+        BAD=0
+        if [ "$FOOPEN" = "1" ]; then
+          log "DNS 已恢复应答，重新接管劫持"
+          FOOPEN=0
+          load_hijack
+        fi
+      else
+        BAD=$((BAD+1))
+        log "DNS 探测无应答（连续 $BAD 次）"
+        if [ "$BAD" -ge 2 ] && [ "$FOOPEN" = "0" ]; then
+          log "DNS 连续 $BAD 次无应答，fail-open 摘掉劫持（退回系统 DNS，防全机断网）"
+          fw_clean
+          FOOPEN=1
+        fi
+      fi
+    fi
+    if ! fw_active && [ "$HIJACK_ENABLE" = "1" ] && [ "$FOOPEN" = "0" ]; then
+      load_hijack
+    fi
+    # 别家链被重建会冲掉我们插的那两条，每轮补回（只补自己，不动别家）
+    if [ "$HIJACK_ENABLE" = "1" ] && [ "$FW" = "iptables" ] && [ "$FOOPEN" = "0" ]; then
+      CH2=$(detect_hijack_chain)
+      if [ -n "$CH2" ] && [ "$CH2" != "OUTPUT" ]; then
+        # 串联模式下保持单份：别家链在场时摘掉可能残留的自建链挂载
+        while iptables -t nat -C OUTPUT -p udp --dport 53 -j DNSFILTER >/dev/null 2>&1; do
+          iptables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER 2>/dev/null || break
+        done
+        iptables -t nat -C "$CH2" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 || \
+          iptables -t nat -I "$CH2" 1 -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+        iptables -t nat -C "$CH2" -p tcp --dport 53 -j RETURN >/dev/null 2>&1 || \
+          iptables -t nat -I "$CH2" 1 -p tcp --dport 53 -j RETURN 2>/dev/null
+      fi
+    fi
+    PID=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
+    if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+      log "mosdns 已退出，看门狗重启"
+      if ! start_mosdns; then
+        log "重启失败，撤掉劫持避免断网"
+        fw_clean
+      fi
+    fi
+  done
+  log "看门狗已退出循环"
+}
+
+main &
+wait
