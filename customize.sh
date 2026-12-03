@@ -4,7 +4,7 @@ SKIPUNZIP=1
 
 [ "$ARCH" = "arm64" ] || abort "! 仅支持 arm64 设备，当前架构：$ARCH"
 
-unzip -o "$ZIPFILE" 'module.prop' 'action.sh' 'service.sh' 'boot.sh' 'zz-dnsfilter.sh' 'uninstall.sh' 'bin/*' 'webroot/*' 'config.default/*' -d "$MODPATH" >/dev/null 2>&1 \
+unzip -o "$ZIPFILE" 'module.prop' 'action.sh' 'service.sh' 'boot.sh' 'zz-dnsfilter.sh' 'uninstall.sh' '使用说明.txt' 'bin/*' 'webroot/*' 'config.default/*' -d "$MODPATH" >/dev/null 2>&1 \
   || abort "! 解包失败，请检查 zip 完整性"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644

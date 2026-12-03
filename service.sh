@@ -514,9 +514,36 @@ main() {
   read -r SELFPID _ < /proc/self/stat 2>/dev/null
   [ -z "$SELFPID" ] && SELFPID=$$
   # 诊断：被信号杀死时留证（正常不该出现）
-  trap 'log "看门狗收到 TERM(pid=$SELFPID)"; exit 0' TERM
-  trap 'log "看门狗收到 HUP(pid=$SELFPID)"; exit 0' HUP
-  trap 'log "看门狗收到 INT(pid=$SELFPID)"; exit 0' INT
+  LOCKD="$DATA/run/start.lockd"
+  # 只删自己的锁：没抢到锁的实例退出时若 rm -rf，会把持有者的锁删掉，
+  # 下一个迟迟来的实例（如 zz 兜底守护拉起的）就会误判"无锁"而重复启动，形成双实例。
+  LOCKD_REL(){ LP=$(cat "$LOCKD/pid" 2>/dev/null); [ "$LP" = "$SELFPID" ] && rm -rf "$LOCKD"; }
+  trap 'LOCKD_REL; log "看门狗收到 TERM(pid=$SELFPID)"; exit 0' TERM
+  trap 'LOCKD_REL; log "看门狗收到 HUP(pid=$SELFPID)"; exit 0' HUP
+  trap 'LOCKD_REL; log "看门狗收到 INT(pid=$SELFPID)"; exit 0' INT
+  trap 'LOCKD_REL' EXIT
+
+  # 并发启动互斥：开机时 boot.sh、zz 兜底守护、手动启动可能同时拉起多份，
+  # 单例守卫要靠 watchdog.pid，而它要等启动末尾才写，中间这段窗口会漏。这里用 mkdir 原子抢锁补齐。
+  if ! mkdir "$LOCKD" 2>/dev/null; then
+    # 对方刚 mkdir 还没写 pid，不能当成残留锁直接删，先等它写（最多 5 秒）
+    LP=""; _i=0
+    while [ $_i -lt 25 ]; do
+      LP=$(cat "$LOCKD/pid" 2>/dev/null)
+      [ -n "$LP" ] && break
+      sleep 0.2
+      _i=$((_i+1))
+    done
+    if [ -n "$LP" ] && [ "$LP" != "$SELFPID" ] && kill -0 "$LP" 2>/dev/null; then
+      log "另一实例正在启动 pid=$LP，本实例退出"
+      exit 0
+    fi
+    # 确实是没有主的残留锁，清掉重抢
+    rm -rf "$LOCKD"
+    mkdir "$LOCKD" 2>/dev/null || { log "抢启动锁失败，本实例退出"; exit 0; }
+  fi
+  echo "$SELFPID" > "$LOCKD/pid"
+
   load_switches
   fw_detect
 
@@ -596,6 +623,7 @@ main() {
   fi
 
   echo "$SELFPID" > "$DATA/run/watchdog.pid"
+  rm -rf "$LOCKD"
   LOOP=0
   BAD=0        # 连续无应答次数
   FOOPEN=0     # 1 = 已因 DNS 假死临时摘掉劫持

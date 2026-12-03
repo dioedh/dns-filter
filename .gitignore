@@ -8,6 +8,7 @@ config/
 
 # 本地测试与诊断脚本，不进仓库
 tools/
+pack.ps1
 *.tmp
 *.log
 *.bak

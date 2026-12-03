@@ -29,7 +29,7 @@ tcp 53 ──RETURN────▶ 上游直连（不经过拦截）
 
 ## 安装
 
-**方式一（推荐）**：在 Releases 下载 `dns-filter-vX.Y.Z.zip`，Magisk / KernelSU 直接刷入，重启生效。
+**方式一（推荐）**：在 Releases 下载最新的 `dns-filter-v*.zip`，Magisk / KernelSU 直接刷入，重启生效。
 
 **方式二**：手机连电脑后双击 `install.bat`，脚本自动推送安装，重启时机由你决定。
 
@@ -91,14 +91,6 @@ tcp 53 ──RETURN────▶ 上游直连（不经过拦截）
 - 每轮巡检只补自己被冲掉的规则，从不碰别人
 
 与 `coloros-cloud-block`、`gdirect`、`procguard` 可同时启用。
-
-## 构建
-
-```powershell
-pwsh -File pack.ps1 -Version v1.1.0
-```
-
-产出 `dns-filter-v1.1.0.zip`，脚本会校验中文条目的 UTF-8 标志位，并拒绝把 `tools/`、`dist/`、测试脚本打进包。
 
 ## 卸载
 

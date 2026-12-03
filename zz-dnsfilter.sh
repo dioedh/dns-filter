@@ -23,11 +23,17 @@ while true; do
   fi
 
   # 模块看门狗健在：全部交给它，本脚本只做规则兜底
+  # 启动窗口内 watchdog.pid 还没写，靠启动锁判断"正在启动"，别插一脚造成双实例
   W=$(cat "$DATA/run/watchdog.pid" 2>/dev/null)
-  if [ -n "$W" ] && kill -0 "$W" 2>/dev/null; then
+  LOCK_ALIVE=0
+  if [ -d "$DATA/run/start.lockd" ]; then
+    NOW=$(date +%s); LMT=$(stat -c %Y "$DATA/run/start.lockd" 2>/dev/null)
+    [ -n "$LMT" ] && [ $((NOW - LMT)) -lt 60 ] && LOCK_ALIVE=1
+  fi
+  if [ "$LOCK_ALIVE" = "1" ] || { [ -n "$W" ] && kill -0 "$W" 2>/dev/null; }; then
     :
   else
-    log "看门狗不在，拉起模块 service.sh"
+    log "看门狗不在且无启动锁，拉起模块 service.sh"
     setsid sh "$MOD/service.sh" >/dev/null 2>&1 &
     sleep 12
   fi
