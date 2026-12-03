@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.1.5
+
+**修复**
+
+- 从旧版升级后 KSU 上的乱码入口还在：`customize.sh` 里的 `rm -rf` 清的是 `modules_update` 那一侧，而 `modules` 目录里的旧 `webroot` 会被热合并原样留下（`cp -af` 只覆盖不删除）。改为双保险：`service.sh` 每次启动先检查并删除 `$MODDIR/webroot`，`action.sh` 点「操作」时再检查一次。这样不管走哪种升级路径、有没有重启，只要模块跑起来，旧入口一定消失
+
 ## v1.1.4
 
 **变更**

@@ -19,6 +19,12 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [action] $*" >> "$LOG"; }
 
 log "用户点击操作按钮"
 
+# 兜底清旧版遗留的 webroot（KSU/APatch 见到它就生成跑不起来的乱码 WebUI 入口）
+if [ -e "$MODDIR/webroot" ]; then
+  rm -rf "$MODDIR/webroot"
+  log "已清除旧版遗留的 webroot"
+fi
+
 # 面板是否已在服务：优先按 pid，其次按端口探测（pid 记录可能因重启失准）
 probe_panel() {
   CODE=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/index.html" 2>/dev/null)

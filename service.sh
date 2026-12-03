@@ -544,6 +544,15 @@ main() {
   fi
   echo "$SELFPID" > "$LOCKD/pid"
 
+  # 清旧版遗留的 webroot（运行态兜底）
+  # KernelSU/APatch 见到模块根目录有 webroot/index.html 就在卡片上生成 WebUI 入口，
+  # 那个入口跑不了本模块的 CGI，只会白屏乱码。安装脚本只能清 modules_update 那一侧，
+  # 从旧版升级后 modules 里的旧目录会被热合并原样留下，所以每次启动再兜一次。
+  if [ -e "$MODDIR/webroot" ]; then
+    rm -rf "$MODDIR/webroot"
+    log "已清除旧版遗留的 webroot（KSU WebUI 入口随之消失）"
+  fi
+
   load_switches
   fw_detect
 
