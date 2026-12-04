@@ -155,9 +155,6 @@ fw_clean() {
         while iptables -t nat -C "$ch" -m owner --uid-owner 0 -j ACCEPT >/dev/null 2>&1; do
           iptables -t nat -D "$ch" -m owner --uid-owner 0 -j ACCEPT 2>/dev/null || break
         done
-        while iptables -t nat -C "$ch" -p tcp --dport 53 -j RETURN >/dev/null 2>&1; do
-          iptables -t nat -D "$ch" -p tcp --dport 53 -j RETURN 2>/dev/null || break
-        done
       done
       if command -v ip6tables >/dev/null 2>&1; then
         ip6tables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER6 2>/dev/null
@@ -190,9 +187,6 @@ cleanup_own_rules() {
     case "$ch" in DNSFILTER|DNSFILTER_F) continue ;; esac
     while iptables -t nat -C "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
       iptables -t nat -D "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
-    done
-    while iptables -t nat -C "$ch" -p tcp --dport 53 -j RETURN >/dev/null 2>&1; do
-      iptables -t nat -D "$ch" -p tcp --dport 53 -j RETURN 2>/dev/null || break
     done
   done
 }
@@ -232,28 +226,23 @@ load_hijack() {
         done
         iptables -t nat -F DNSFILTER 2>/dev/null
         iptables -t nat -X DNSFILTER 2>/dev/null
-        # 插别家链首：udp 53 转 5353 先过拦截，tcp 53 放行（只插自己两条，不改不删别家规则）
+        # 追加链尾：只加自己一条 udp 53→5353。不插链首、不插 tcp 放行、不删别家规则。
+        # 链里已有别家的 53 兜底规则时，本模块排在它后面，让别家先命中（共存优先）。
         while iptables -t nat -C "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
           iptables -t nat -D "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
         done
-        while iptables -t nat -C "$CH" -m owner --uid-owner 0 -j ACCEPT >/dev/null 2>&1; do
-          iptables -t nat -D "$CH" -m owner --uid-owner 0 -j ACCEPT 2>/dev/null || break
-        done
-        while iptables -t nat -C "$CH" -p tcp --dport 53 -j RETURN >/dev/null 2>&1; do
-          iptables -t nat -D "$CH" -p tcp --dport 53 -j RETURN 2>/dev/null || break
-        done
-        iptables -t nat -I "$CH" 1 -p tcp --dport 53 -j RETURN 2>/dev/null
-        iptables -t nat -I "$CH" 1 -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
-        log "已在 $CH 链首串联（udp 53→5353，tcp 53 放行），未建自建链、无双份"
+        iptables -t nat -A "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+        log "已在 $CH 链尾追加（udp 53→5353），不抢位置、不插 tcp 放行、不删别家规则"
       else
         # 兜底：没有可串联的别家链，才建自建链（追加链尾给别家让路）
         iptables -t nat -N DNSFILTER 2>/dev/null
         iptables -t nat -F DNSFILTER 2>/dev/null
-        # 只放行去回环地址的查询（本机服务互访），其余 53 一律跳 5353。
+        # 只放行去回环地址的查询（本机服务互访），其余 udp 53 一律跳 5353。
+        # tcp 53 不碰：mosdns 只监听 UDP，留一条 tcp RETURN 反而会抢在别家前面造成泄漏，
+        # 交回系统/别家模块处理即可。
         # 注意：不能按 uid 0 放行——Android 的 netd 本身以 root 运行，
         # 放行 root 等于放行全部系统解析，广告拦截会整体失效。
         iptables -t nat -A DNSFILTER -d 127.0.0.0/8 -j RETURN
-        iptables -t nat -A DNSFILTER -p tcp --dport 53 -j RETURN
         iptables -t nat -A DNSFILTER -p udp --dport 53 -j REDIRECT --to-ports 5353
         while iptables -t nat -C OUTPUT -p udp --dport 53 -j DNSFILTER >/dev/null 2>&1; do
           iptables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER 2>/dev/null || break
@@ -682,9 +671,7 @@ main() {
           iptables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER 2>/dev/null || break
         done
         iptables -t nat -C "$CH2" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 || \
-          iptables -t nat -I "$CH2" 1 -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
-        iptables -t nat -C "$CH2" -p tcp --dport 53 -j RETURN >/dev/null 2>&1 || \
-          iptables -t nat -I "$CH2" 1 -p tcp --dport 53 -j RETURN 2>/dev/null
+          iptables -t nat -A "$CH2" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
       fi
     fi
     PID=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)

@@ -1,6 +1,6 @@
 id=dns-filter
 name=Delete& DNS Filter
-version=v1.1.5
-versionCode=115
+version=v1.1.6
+versionCode=116
 author=Delete&
 description=订阅+手动双源DNS域名拦截 | 无VPN | v4+v6双栈透明劫持 | 面板在面具「操作」按钮打开

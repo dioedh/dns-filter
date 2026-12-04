@@ -29,13 +29,10 @@ if command -v iptables >/dev/null 2>&1; then
   iptables -t filter -F DNSFILTER_F 2>/dev/null
   iptables -t filter -X DNSFILTER_F 2>/dev/null
 
-  # 清掉插在别家链里的自有规则（只删自己的，不动别家）
+  # 清掉插在别家链里的自有规则（只删自己的 udp 53→5353，不动别家）
   for ch in $(iptables -t nat -S 2>/dev/null | sed -n 's/^-N \([^ ]\{1,\}\)$/\1/p'); do
     while iptables -t nat -C "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
       iptables -t nat -D "$ch" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
-    done
-    while iptables -t nat -C "$ch" -p tcp --dport 53 -j RETURN >/dev/null 2>&1; do
-      iptables -t nat -D "$ch" -p tcp --dport 53 -j RETURN 2>/dev/null || break
     done
   done
 fi
