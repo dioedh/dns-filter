@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - WebUI 后端唯一入口
+# DNS Filter - WebUI 后端唯一入口
 # 用法：api.sh <action> [args]
 # 输出：单行 JSON  {"ok":true,"data":...} 或 {"ok":false,"msg":"..."}
 # 安全：case 白名单分派，无通用命令执行，文本走 base64，写盘原子替换

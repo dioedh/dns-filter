@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - 面板 TTL 看护（单例）
+# DNS Filter - 面板 TTL 看护（单例）
 # 用法：panel-ttl.sh [秒]  默认 7200
 DATA=/data/adb/dns-filter
 RUN=$DATA/run

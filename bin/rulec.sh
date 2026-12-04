@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - 规则编译器（纯 sed/grep 实现，不依赖 awk）
+# DNS Filter - 规则编译器（纯 sed/grep 实现，不依赖 awk）
 # 输入：config/sub_list.txt + config/manual_rules.txt + config/whitelist.txt
 # 输出：rules/block.txt、rules/whitelist.txt、rules/rejects.log
 # 用法：rulec.sh [--apply] [--job <id>]
@@ -47,7 +47,7 @@ fetch_one() {
   U="$1"; O="$2"; T="$O.part"
   rm -f "$T"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -m "$SUB_TIMEOUT" -A "DeleteDNSFilter/1.0" "$U" -o "$T" 2>/dev/null
+    curl -fsSL -m "$SUB_TIMEOUT" -A "DNSFilter/1.0" "$U" -o "$T" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
     wget -q -T "$SUB_TIMEOUT" -O "$T" "$U" 2>/dev/null
   else

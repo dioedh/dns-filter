@@ -17,6 +17,11 @@ header{position:sticky;top:0;z-index:9;background:rgba(14,17,22,.96);backdrop-fi
   border-bottom:1px solid var(--line);padding:12px 14px;display:flex;align-items:center;gap:10px}
 header .ttl{font-weight:600;font-size:15px;flex:1}
 header .ver{color:var(--dim);font-size:12px;font-weight:400;margin-left:6px}
+.ft{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:16px 14px calc(22px + env(safe-area-inset-bottom));color:var(--dim);font-size:12px;
+  border-top:1px solid var(--line);margin-top:16px}
+.ft a{color:var(--acc);text-decoration:none;word-break:break-all}
+.ft a:active{opacity:.7}
 .dot{width:9px;height:9px;border-radius:50%;background:#555;flex:0 0 auto}
 .dot.on{background:var(--ok);box-shadow:0 0 0 3px rgba(57,192,122,.15)}
 .dot.warn{background:var(--warn)}
@@ -73,7 +78,7 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
 </head>
 <body>
 <header>
-  <div class="ttl">Delete&amp; DNS Filter<span class="ver" id="ver">v1.0.0</span></div>
+  <div class="ttl">DNS Filter<span class="ver" id="ver">v1.0.0</span></div>
   <div class="dot" id="dot"></div>
 </header>
 <nav>
@@ -173,6 +178,10 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
     </div>
   </section>
 </main>
+<footer class="ft">
+  <span>DNS Filter</span>
+  <a href="https://github.com/dioedh/dns-filter" target="_blank" rel="noopener">github.com/dioedh/dns-filter</a>
+</footer>
 <div id="toast"></div>
 <script src="app.js"></script>
 </body>

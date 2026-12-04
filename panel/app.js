@@ -1,4 +1,4 @@
-/* Delete& DNS Filter - 本地面板前端（纯 HTTP 后端，无 KSU 依赖）
+/* DNS Filter - 本地面板前端（纯 HTTP 后端，无 KSU 依赖）
  * 约束：零外链、只走 cgi-bin/api、长任务异步轮询、渲染不拼 HTML
  */
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }

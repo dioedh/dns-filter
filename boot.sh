@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - 开机自启入口
+# DNS Filter - 开机自启入口
 # 由 Magisk 在 late_start 阶段执行（安装到 /data/adb/service.d/）。
 # 只负责把模块 service.sh 拉起来，自己立刻返回，不常驻。
 

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - 启动与守护
+# DNS Filter - 启动与守护
 # 要点：冲突只读探测 + 自动让路；nft 优先/iptables 回退；只加自己的链，追加到链尾不抢位置
 
 case "$0" in

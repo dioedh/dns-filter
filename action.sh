@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - 面具「操作」按钮入口
+# DNS Filter - 面具「操作」按钮入口
 # 作用：按需启动本地面板，然后用浏览器打开
 
 MODDIR=${0%/*}

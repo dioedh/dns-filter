@@ -1,11 +1,11 @@
 @echo off
 chcp 936 >nul
 setlocal enabledelayedexpansion
-title Delete^& DNS Filter п╤ть
+title DNS Filter п╤ть
 cd /d "%~dp0"
 
 echo ============================================
-echo    Delete^& DNS Filter  п╤ть
+echo    DNS Filter  п╤ть
 echo ============================================
 echo.
 

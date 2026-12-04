@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - 卸载清理
+# DNS Filter - 卸载清理
 # 只清本模块自建的链/表，绝不碰其它模块规则
 
 DATA=/data/adb/dns-filter

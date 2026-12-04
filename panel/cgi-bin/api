@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - CGI 入口（busybox httpd 调用）
+# DNS Filter - CGI 入口（busybox httpd 调用）
 # 请求体：第一行 action，其后每行一个 base64 参数
 # 输出：Content-Type 头 + 单行 JSON
 

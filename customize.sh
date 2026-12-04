@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Delete& DNS Filter - 安装预处理
+# DNS Filter - 安装预处理
 SKIPUNZIP=1
 
 [ "$ARCH" = "arm64" ] || abort "! 仅支持 arm64 设备，当前架构：$ARCH"

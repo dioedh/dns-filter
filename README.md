@@ -1,4 +1,4 @@
-# Delete& DNS Filter
+# DNS Filter
 
 Magisk / KernelSU 用的 DNS 广告拦截模块。把本机 DNS 请求透明引流到模块内置的 mosdns，用订阅与手动规则做域名层拦截；不走 VPN、不占 VPN 槽位，可以和任意代理模块共存。
 
@@ -111,5 +111,3 @@ rm -rf /data/adb/dns-filter
 ## 免责
 
 见 [DISCLAIMER.md](DISCLAIMER.md)。订阅规则由第三方提供，作者不对其内容与有效性负责。
-
-作者：Delete&

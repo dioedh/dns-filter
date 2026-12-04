@@ -1,12 +1,12 @@
 @echo off
 chcp 936 >nul
 setlocal enabledelayedexpansion
-title Delete^& DNS Filter 一键安装
+title DNS Filter 一键安装
 set "ZIP=dns-filter-v1.0.0.zip"
 cd /d "%~dp0"
 
 echo ============================================
-echo    Delete^& DNS Filter  一键安装
+echo    DNS Filter  一键安装
 echo ============================================
 echo.
 
