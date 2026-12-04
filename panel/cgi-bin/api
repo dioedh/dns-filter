@@ -6,11 +6,20 @@
 export PATH=/system/bin:/system/xbin:/data/adb/magisk:$PATH
 MOD=/data/adb/modules/dns-filter
 DATA=/data/adb/dns-filter
+RUN=$DATA/run
 BB=/data/adb/magisk/busybox
 [ -x "$BB" ] || BB=busybox
 
-emit_deny() {
-  printf 'Status: 403 Forbidden\r\n'
+emit_deny() {   # $1=提示  $2=状态码（403 默认 / 400）
+  if [ "${2:-403}" = "400" ]; then ST='400 Bad Request'; else ST='403 Forbidden'; fi
+  # 拒绝也要留痕，否则“面板打不开”时完全看不到浏览器发了什么
+  if [ -d "$RUN" ]; then
+    printf '%s DENY %s ref=%s ua=%s\n' "$(date '+%m-%d %H:%M:%S')" "$1" \
+      "$(printf '%s' "${HTTP_REFERER:-none}|${HTTP_ORIGIN:-none}" | tr -d '\r\n' | cut -c1-60)" \
+      "$(printf '%s' "${HTTP_USER_AGENT:-none}" | tr -d '\r\n' | cut -c1-40)" >> "$RUN/panel-req.log" 2>/dev/null
+    tail -n 200 "$RUN/panel-req.log" > "$RUN/.rq.tmp" 2>/dev/null && mv -f "$RUN/.rq.tmp" "$RUN/panel-req.log" 2>/dev/null
+  fi
+  printf 'Status: %s\r\n' "$ST"
   printf 'Content-Type: application/json; charset=utf-8\r\n'
   printf 'Cache-Control: no-store\r\n'
   printf 'Connection: close\r\n\r\n'
@@ -18,15 +27,22 @@ emit_deny() {
   exit 0
 }
 
-# 来源校验：只接受本面板页面发起的请求（防跨站伪造）
+# 来源校验：httpd 只绑 127.0.0.1，外部本来就访问不到。
+# 浏览器 / WebView / 隐私模式可能不发 Referer、Origin，这种情况放行，否则面板会整片“HTTP 403”。
+# 只要来源是本机回环（任意端口 / localhost / [::1]）就放行；明确来自外站才拒绝。
 REF="${HTTP_REFERER:-}${HTTP_ORIGIN:-}"
-case "$REF" in
-  *127.0.0.1:8099*|*localhost:8099*) ;;
-  *) emit_deny "forbidden" ;;
-esac
+if [ -n "$REF" ]; then
+  case "$REF" in
+    *://127.0.0.1|*://127.0.0.1[:/]*|*://localhost|*://localhost[:/]*|*://\[::1\]|*://\[::1\][:/]*) ;;
+    *) emit_deny "forbidden: bad origin" ;;
+  esac
+fi
 
 # 只接受 POST
-[ "${REQUEST_METHOD:-GET}" = "POST" ] || emit_deny "method not allowed"
+[ "${REQUEST_METHOD:-GET}" = "POST" ] || emit_deny "method not allowed" 400
+
+# 活跃时间戳：面板 TTL 按空闲时间算，正在使用不会被中途关掉
+[ -d "$RUN" ] && : > "$RUN/httpd.active" 2>/dev/null
 
 BODY=$(head -c 65536)
 ACT=$(printf '%s\n' "$BODY" | sed -n '1p' | tr -d '\r')
@@ -44,12 +60,37 @@ P3=$(dcd "$L4")
 case "$ACT" in
   status|sub.list|sub.add|sub.del|sub.toggle|sub.test|apply|update|job.status|\
   manual.get|whitelist.get|upstream.get|blob.begin|blob.add|blob.save|blob.cancel|\
-  config.get|config.set|log.tail|version) ;;
-  *) emit_deny "unknown action" ;;
+  config.get|config.set|log.tail|recompile|version|ui.log) ;;
+  *) emit_deny "unknown action: $ACT" 400 ;;
 esac
 
 printf 'Content-Type: application/json; charset=utf-8\r\n'
 printf 'Cache-Control: no-store\r\n'
 printf 'Connection: close\r\n\r\n'
 
-exec sh "$MOD/panel/api.sh" "$ACT" "$P1" "$P2" "$P3"
+# 包一层兜底：后端崩了 / 没输出时返回可读 JSON，避免前端只看到“后端无返回”
+OUT=$(sh "$MOD/panel/api.sh" "$ACT" "$P1" "$P2" "$P3" 2>/dev/null)
+RC=$?
+[ -n "$OUT" ] || OUT="{\"ok\":false,\"msg\":\"后端无返回（rc=$RC），请查看模块日志\"}"
+
+# 异常留痕：只有输出不是单行 JSON 才记，便于事后定位“返回格式异常”到底来自哪个 action
+case "$OUT" in
+  "{"*"}") ;;
+  *)
+    printf '%s act=%s rc=%s len=%s head=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$ACT" "$RC" "${#OUT}" \
+      "$(printf '%s' "$OUT" | head -c 120 | tr '\n\t' '  ')" >> "$RUN/panel-anomaly.log" 2>/dev/null
+    tail -n 40 "$RUN/panel-anomaly.log" > "$RUN/.pa.tmp" 2>/dev/null && mv -f "$RUN/.pa.tmp" "$RUN/panel-anomaly.log" 2>/dev/null
+    ;;
+esac
+
+printf '%s\n' "$OUT"
+
+# 请求留痕：面板出问题时用来判断“浏览器到底发了什么、拿到多少”，只留最近 200 条
+if [ -d "$RUN" ]; then
+  printf '%s %s act=%s ua=%s ref=%s len=%s head=%s\n' \
+    "$(date '+%m-%d %H:%M:%S')" "${REQUEST_METHOD:-?}" "$ACT" \
+    "$(printf '%s' "${HTTP_USER_AGENT:-none}" | tr -d '\r\n' | cut -c1-40)" \
+    "$(printf '%s' "${HTTP_REFERER:-none}" | tr -d '\r\n' | cut -c1-40)" \
+    "${#OUT}" "$(printf '%s' "$OUT" | head -c 24 | tr -d '\r\n')" >> "$RUN/panel-req.log" 2>/dev/null
+  tail -n 200 "$RUN/panel-req.log" > "$RUN/.rq.tmp" 2>/dev/null && mv -f "$RUN/.rq.tmp" "$RUN/panel-req.log" 2>/dev/null
+fi

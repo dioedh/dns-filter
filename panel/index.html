@@ -2,7 +2,9 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Cache-Control" content="no-store">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,">
 <title>DNS Filter</title>
 <style>
 :root{
@@ -73,12 +75,13 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .empty{color:var(--dim);text-align:center;padding:22px 0;font-size:13px}
 .tag{font-size:11px;padding:2px 7px;border-radius:6px;background:var(--card2);color:var(--dim)}
+#errbar{display:none;margin:10px 12px 0;padding:10px 12px;border-radius:10px;background:rgba(229,83,75,.12);border:1px solid rgba(229,83,75,.5);color:#ffb3ae;font-size:12px;line-height:1.6;word-break:break-all}
 .tag.ok{color:var(--ok)}.tag.err{color:var(--err)}.tag.warn{color:var(--warn)}
 </style>
 </head>
 <body>
 <header>
-  <div class="ttl">DNS Filter<span class="ver" id="ver">v1.0.0</span></div>
+  <div class="ttl">DNS Filter<span class="ver" id="ver">—</span></div>
   <div class="dot" id="dot"></div>
 </header>
 <nav>
@@ -89,6 +92,7 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
   <button data-tab="logs">日志</button>
 </nav>
 <main>
+  <div id="errbar"></div>
   <section id="tab-status" class="on">
     <div class="card">
       <h3>运行状态</h3>
@@ -102,6 +106,7 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
       </div>
       <div class="hint" id="k-time">上次更新：—</div>
       <div class="hint" id="k-conflict" style="color:var(--warn)"></div>
+      <div class="hint" id="k-subnote" style="display:none;color:var(--warn)"></div>
       <div class="bar"><button class="btn" id="btn-refresh-status">刷新</button></div>
     </div>
     <div class="card">
@@ -152,7 +157,7 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
   <section id="tab-settings">
     <div class="card">
       <h3>开关</h3>
-      <div class="row"><div class="grow"><div class="nm">IPv6 DNS 劫持</div><div class="sub">关闭后仅劫持 IPv4，移动数据可能漏拦</div></div><button class="sw" data-key="v6"></button></div>
+      <div class="row"><div class="grow"><div class="nm">IPv6 DNS 劫持</div><div class="sub">关闭后仅劫持 IPv4，移动数据可能漏拦</div><div class="hint" id="v6-note" style="display:none;color:var(--warn)">当前内核没有 ip6tables nat 表，本机 IPv6 实际未劫持（开关只对支持的机型生效）</div></div><button class="sw" data-key="v6"></button></div>
       <div class="row"><div class="grow"><div class="nm">拦截 DoT(853) 出站</div><div class="sub">高危：开启后系统私有 DNS 会失效</div></div><button class="sw" data-key="doh_block"></button></div>
       <div class="row"><div class="grow"><div class="nm">DNS 查询日志</div><div class="sub">排查用，会增加耗电与日志体积</div></div><button class="sw" data-key="query_log"></button></div>
       <div class="row"><div class="grow"><div class="nm">允许正则规则</div><div class="sub">性能与误杀风险自负，上限 200 条</div></div><button class="sw" data-key="regex"></button></div>
@@ -162,7 +167,7 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
     <div class="card">
       <h3>上游 DNS</h3>
       <div class="row"><div class="grow"><div class="nm">跟随系统 DNS</div><div class="sub">未命中黑名单的域名交给当前网络下发的 DNS 解析</div></div><span id="up-current" style="color:#7c8aa5;font-size:13px">读取中…</span></div>
-      <div class="hint">换了 WiFi 或开关移动数据会自动适配，无需手动设置。命中的广告域名直接拦截，不经过上游。</div>
+      <div class="hint">上游严格跟随系统 DNS（换 WiFi 或切移动数据会自动重建），不写死固定地址。命中的广告域名直接拦截，不经过上游。</div>
     </div>
   </section>
 
@@ -180,9 +185,10 @@ pre{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:1
 </main>
 <footer class="ft">
   <span>DNS Filter</span>
+  <span id="build" style="opacity:.55;margin-left:8px">__BUILD__</span>
   <a href="https://github.com/dioedh/dns-filter" target="_blank" rel="noopener">github.com/dioedh/dns-filter</a>
 </footer>
 <div id="toast"></div>
-<script src="app.js"></script>
+<script src="app.js?v=874ce2b4"></script>
 </body>
 </html>

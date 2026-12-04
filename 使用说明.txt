@@ -1,4 +1,4 @@
-﻿DNS Filter  v1.1.7
+DNS Filter  v1.1.9
 订阅 + 手动双源 DNS 广告拦截 | 无 VPN | IPv4+IPv6 双栈 | 面板在面具「操作」按钮打开
 配套 coloros-cloud-block
 

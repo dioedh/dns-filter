@@ -2,9 +2,37 @@
  * 约束：零外链、只走 cgi-bin/api、长任务异步轮询、渲染不拼 HTML
  */
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+/* 保存/编译互斥：编译期间再点保存会静默无效，必须给出提示而不是把按钮禁用掉 */
+let BUSY = false;
 
 /* 请求体格式：第一行 action，其后每行一个 base64 参数（避免 URL 编码问题） */
+function showErr(msg) {
+  const b = document.getElementById('errbar');
+  if (!b) return;
+  b.textContent = msg;
+  b.style.display = 'block';
+}
+function hideErr() {
+  const b = document.getElementById('errbar');
+  if (b) b.style.display = 'none';
+}
+/* 错误横幅点一下可关闭，避免旧报错一直挂在页面上让人以为还在出错 */
+document.addEventListener('click', e => {
+  const b = e.target && e.target.id === 'errbar' ? e.target : null;
+  if (b) hideErr();
+});
+function fail(msg) { showErr(msg); throw new Error(msg); }
+/* 出错时把“哪个接口、拿到什么”回传到设备日志，便于定位；失败静默，不影响界面 */
+function reportFailure(action, msg) {
+  try {
+    const body = ['ui.log', b64encode(String(action || '-')), b64encode(String(msg || '-'))].join('\n');
+    fetch('/cgi-bin/api', { method: 'POST', body, cache: 'no-store', keepalive: true,
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' } });
+  } catch (e) { /* 忽略 */ }
+}
+
 async function api(action, ...args) {
+  const F = m => { reportFailure(action, m); fail(m); };
   const body = [action].concat(args.map(a => b64encode(String(a)))).join('\n');
   let resp;
   try {
@@ -15,14 +43,16 @@ async function api(action, ...args) {
       headers: { 'Content-Type': 'text/plain;charset=UTF-8' }
     });
   } catch (e) {
-    throw new Error('面板服务未响应，请在面具里点一次「操作」重开面板');
+    F('[' + action + '] 面板服务未响应，请在面具里点一次「操作」重开面板');
   }
-  if (!resp.ok) throw new Error('HTTP ' + resp.status);
   const txt = (await resp.text()).trim();
-  if (!txt) throw new Error('后端无返回，请检查模块是否已安装');
-  let j;
-  try { j = JSON.parse(txt); } catch (e) { throw new Error('返回格式异常：' + txt.slice(0, 60)); }
-  if (j.ok === false) throw new Error(j.msg || '操作失败');
+  let j = null;
+  try { j = txt ? JSON.parse(txt) : null; } catch (e) { j = null; }
+  if (j && j.ok === false) F('[' + action + '] ' + (j.msg || ('HTTP ' + resp.status)));
+  if (!resp.ok) F('[' + action + '] HTTP ' + resp.status + (txt ? '：' + txt.slice(0, 60) : ''));
+  if (!txt) F('[' + action + '] 后端无返回，请检查模块是否已安装');
+  if (!j) F('[' + action + '] 返回格式异常：' + txt.slice(0, 80) + '…');
+  hideErr();
   return j;
 }
 
@@ -74,25 +104,40 @@ async function loadStatus() {
   try {
     const r = await api('status');
     const d = r.data;
-    $('ver').textContent = d.ver || 'v1.0.0';
+    $('ver').textContent = d.ver || '-';
     $('k-mos').textContent = d.mosdns ? '运行中' : '未运行';
     $('k-mos').style.color = d.mosdns ? 'var(--ok)' : 'var(--err)';
-    $('k-nft').textContent = d.conflict ? '已让路' : (d.hijack ? '已启用' : '未启用');
-    $('k-nft').style.color = d.conflict ? 'var(--warn)' : (d.hijack ? 'var(--ok)' : 'var(--err)');
+    const hj = !!d.hijack, cf = (d.conflict || '').trim();
+    $('k-nft').textContent = hj ? (cf ? '已启用（与别家共存）' : '已启用') : (cf ? '已让路' : '未启用');
+    $('k-nft').style.color = hj ? 'var(--ok)' : (cf ? 'var(--warn)' : 'var(--err)');
     $('k-block').textContent = d.block;
     $('k-wl').textContent = d.whitelist;
     $('k-manual').textContent = d.manual;
     $('k-rej').textContent = d.rejects;
-    $('k-time').textContent = '上次更新：' + d.updated;
+    $('k-time').textContent = '规则编译于：' + d.updated;
     const c = $('k-conflict');
-    c.textContent = d.conflict ? ('已让路：检测到 ' + d.conflict + ' 占用 DNS，本模块不劫持') : '';
+    c.textContent = cf ? (hj ? '与 ' + cf + ' 共存：已在对方链尾串联，拦截照常生效' : '已让路：检测到 ' + cf + ' 占用 DNS，本模块不劫持') : '';
     const dot = $('dot');
     dot.className = 'dot ' + (!d.mosdns ? 'warn' : (d.hijack || d.conflict ? 'on' : 'warn'));
     const sw = d.sw || {};
-    document.querySelectorAll('.sw').forEach(el => {
+    // 只刷新带 data-key 的配置开关；订阅行开关由 loadSubs 自己维护，不能被这里按 undefined 覆盖成关
+    document.querySelectorAll('.sw[data-key]').forEach(el => {
       const k = el.dataset.key;
-      el.classList.toggle('on', !!sw[k]);
+      if (k) el.classList.toggle('on', !!sw[k]);
     });
+    const v6n = $('v6-note');
+    if (v6n) v6n.style.display = (sw.v6 && d.v6ok === 0) ? '' : 'none';
+    const sn = $('k-subnote');
+    if (sn) {
+      const bad = Number(d.subfail || 0);
+      if (bad > 0) {
+        sn.style.display = '';
+        sn.textContent = '订阅更新：' + d.subok + ' 成功 / ' + bad + ' 失败（' + (d.subtime || '-') + '），失败项沿用旧缓存，可用“测速”排查';
+      } else {
+        sn.style.display = 'none';
+        sn.textContent = '';
+      }
+    }
   } catch (e) {
     toast(e.message, 3200);
   }
@@ -255,7 +300,9 @@ $('btn-manual-load').addEventListener('click', loadManual);
 
 $('btn-manual-save').addEventListener('click', async () => {
   const btn = $('btn-manual-save');
-  btn.disabled = true; btn.textContent = '保存中…';
+  if (BUSY) { toast('上一次保存还在编译，请稍候几秒再点', 2600); return; }
+  BUSY = true;
+  btn.textContent = '保存中…';
   try {
     const r = await saveText('manual', $('manual-editor').value);
     toast('已保存 ' + r.lines + ' 行，正在编译…');
@@ -266,7 +313,7 @@ $('btn-manual-save').addEventListener('click', async () => {
   } catch (e) {
     toast(e.message, 3600);
   } finally {
-    btn.disabled = false; btn.textContent = '保存并应用';
+    BUSY = false; btn.textContent = '保存并应用';
   }
 });
 
@@ -278,13 +325,17 @@ async function loadWhitelist() {
   } catch (e) { toast(e.message, 3000); }
 }
 $('btn-wl-save').addEventListener('click', async () => {
+  if (BUSY) { toast('上一次保存还在编译，请稍候几秒再点', 2600); return; }
+  BUSY = true;
   try {
     await saveText('whitelist', $('wl-editor').value);
     toast('白名单已保存，正在应用…');
     const a = await api('apply');
     await waitJob(a.data.job);
     toast('已生效');
+    loadStatus();
   } catch (e) { toast(e.message, 3600); }
+  finally { BUSY = false; }
 });
 
 /* ---------- 任务 ---------- */
@@ -327,10 +378,12 @@ async function loadSettings() {
     const r = await api('config.get');
     const d = r.data;
     const map = { v6: 'v6', doh_block: 'doh_block', query_log: 'query_log', regex: 'regex', strict: 'strict', auto_update: 'auto_update', whitelist: 'whitelist', blacklist: 'blacklist' };
-    document.querySelectorAll('.sw').forEach(el => {
+    document.querySelectorAll('.sw[data-key]').forEach(el => {
       const k = map[el.dataset.key];
       if (k) el.classList.toggle('on', !!d[k]);
     });
+    const v6n2 = $('v6-note');
+    if (v6n2) v6n2.style.display = (d.v6 && d.v6ok === 0) ? '' : 'none';
     const hi = $('in-hours');
     if (hi) hi.value = d.hours || 6;
     const up = await api('upstream.get');
@@ -342,9 +395,10 @@ async function loadSettings() {
   } catch (e) { toast(e.message, 3000); }
 }
 
-document.querySelectorAll('.sw').forEach(el => {
+document.querySelectorAll('.sw[data-key]').forEach(el => {
   el.addEventListener('click', async () => {
     const key = el.dataset.key;
+    if (!key) return;
     const next = el.classList.contains('on') ? 0 : 1;
     try {
       await api('config.set', key, String(next));

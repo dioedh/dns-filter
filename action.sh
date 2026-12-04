@@ -32,7 +32,8 @@ probe_panel() {
 }
 
 PID=$(cat "$RUN/httpd.pid" 2>/dev/null)
-if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && probe_panel; then
+# pid 号可能已被系统回收给别的进程，必须确认它确实是 httpd 才认
+if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && grep -qa httpd "/proc/$PID/cmdline" 2>/dev/null && probe_panel; then
   echo "面板已在运行：http://127.0.0.1:$PORT/"
 elif probe_panel; then
   # 端口上已是本模块面板，找回 pid 复用
@@ -79,5 +80,6 @@ done
 sleep 1
 setsid sh "$MODDIR/bin/panel-ttl.sh" 7200 >/dev/null 2>&1 &
 
-am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/" >/dev/null 2>&1
+: > "$RUN/httpd.active" 2>/dev/null
+am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/?v=$(date +%s)" >/dev/null 2>&1
 echo "已在浏览器中打开面板"

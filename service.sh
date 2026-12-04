@@ -28,24 +28,18 @@ log() {
 
 load_switches() {
   HIJACK_ENABLE=1; ENABLE_V6_HIJACK=1; ENABLE_DOH_BLOCK=0
-  ENABLE_QUERY_LOG=0; SUB_UPDATE_HOURS=6; FORCE_TAKEOVER=0; AUTO_TAKEOVER=1; CHAIN_UPSTREAM=1; CACHE_SIZE=65536
+  ENABLE_QUERY_LOG=0; SUB_UPDATE_HOURS=6; FORCE_TAKEOVER=0; AUTO_TAKEOVER=1; CHAIN_UPSTREAM=0; CACHE_SIZE=65536
   SUB_AUTO_UPDATE=1; WL_ENABLE=1; BL_ENABLE=1
   _F="$DATA/config/switches.conf"
   [ -f "$_F" ] && . "$_F"
-  # 关键开关自我校正：本模块定位是常开串联。
-  # 旧模板/面板误写会把 HIJACK_ENABLE 或 AUTO_TAKEOVER 写成 0，导致整场不拦截，启动时纠正回来。
+  # 开关默认值：只在键缺失时补默认（1=开）。
+  # 用户显式写成 0 时必须尊重，不然每次启动强行改回 1，面板与手工配置等于无效。
   if [ -f "$_F" ]; then
-    for _kv in HIJACK_ENABLE=1 AUTO_TAKEOVER=1 CHAIN_UPSTREAM=1; do
+    for _kv in HIJACK_ENABLE=1 AUTO_TAKEOVER=1; do
       _k=${_kv%%=*}; _v=${_kv#*=}
-      if grep -q "^$_k=" "$_F" 2>/dev/null; then
-        [ "$(grep -m1 "^$_k=" "$_F" | cut -d= -f2 | tr -d '\r ')" = "$_v" ] || \
-          sed -i "s|^$_k=.*|$_k=$_v|" "$_F" 2>/dev/null
-      else
-        echo "$_k=$_v" >> "$_F"
-      fi
+      grep -q "^$_k=" "$_F" 2>/dev/null || echo "$_k=$_v" >> "$_F"
     done
   fi
-  HIJACK_ENABLE=1; AUTO_TAKEOVER=1; CHAIN_UPSTREAM=1
 }
 
 # ---------- 冲突探测（只读，绝不动别家） ----------
@@ -384,22 +378,29 @@ build_conf() {
       L=$(printf '%s' "$L" | tr -d '\r ')
       [ -z "$L" ] && continue
       case "$L" in \#*) continue ;; esac
-      # system 关键字：展开为当前网络下发的 DNS
+      # system 关键字：展开为当前活动网络下发的 DNS（严格跟随系统，不写死任何固定上游）
       if [ "$L" = "system" ]; then
-        SYS=$(detect_sys_dns)
+        SYS=""
+        _try=0
+        while [ "$_try" -lt 6 ]; do
+          SYS=$(detect_sys_dns)
+          [ -n "$SYS" ] && break
+          _try=$((_try+1))
+          sleep 1
+        done
         if [ -z "$SYS" ]; then
-          log "未取到系统 DNS，回退默认上游"
-        else
-          for ip in $SYS; do
-            UL="$UL        - addr: \"tcp://$ip:53\"
-"
-            SYSALL="$SYSALL$ip "
-            CNT=$((CNT+1))
-            log "跟随系统 DNS（TCP 上游）：$ip"
-            [ "$CNT" -ge 4 ] && break
-          done
-          [ "$CNT" -ge 4 ] && break
+          log "未取到系统 DNS（已重试 ${_try} 次），本轮不启动，等网络就绪后由看门狗重试"
+          return 1
         fi
+        for ip in $SYS; do
+          UL="$UL        - addr: \"tcp://$ip:53\"
+"
+          SYSALL="$SYSALL$ip "
+          CNT=$((CNT+1))
+          log "跟随系统 DNS（TCP 上游）：$ip"
+          [ "$CNT" -ge 4 ] && break
+        done
+        [ "$CNT" -ge 4 ] && break
         continue
       fi
       case "$L" in
@@ -413,10 +414,8 @@ build_conf() {
     done < "$DATA/config/upstream.txt"
   fi
   if [ -z "$UL" ]; then
-    UL='        - addr: "https://223.5.5.5/dns-query"
-        - addr: "udp://119.29.29.29"
-'
-    CNT=2
+    log "upstream.txt 未配置有效上游，本轮不启动（严格跟随系统，不写死固定上游）"
+    return 1
   fi
 
   LVL="warn"
@@ -490,18 +489,42 @@ write_state() {
   [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && MOS=1
   HJ=0
   fw_active && HJ=1
+  V6=0
+  if [ "$ENABLE_V6_HIJACK" = "1" ] && ip6tables -t nat -S >/dev/null 2>&1; then V6=1; fi
   cat > "$STATE" <<EOF
-{"mosdns":$MOS,"hijack":$HJ,"v6":$ENABLE_V6_HIJACK,"fw":"$FW","conflict":"$CONFLICT","updated":"$(date '+%Y-%m-%d %H:%M:%S')"}
+{"mosdns":$MOS,"hijack":$HJ,"v6":$V6,"fw":"$FW","conflict":"$CONFLICT","updated":"$(date '+%Y-%m-%d %H:%M:%S')"}
 EOF
 }
 
 # ---------- 主流程 ----------
-main() {
-  # main 在子 shell 中运行，$$ 是外层父 shell，必须取真实 pid。
+# 运行目录清理：job 状态文件 3 天、上传缓冲 1 天、编译临时目录 1 天，过期即删
+prune_run() {
+  NOWP=$(date +%s)
+  for f in "$DATA"/run/job-*.json; do
+    [ -f "$f" ] || continue
+    T=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+    [ "$T" != "0" ] && [ $((NOWP - T)) -gt 259200 ] && rm -f "$f"
+  done
+  for f in "$DATA"/run/blob/*.b64; do
+    [ -f "$f" ] || continue
+    T=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+    [ "$T" != "0" ] && [ $((NOWP - T)) -gt 86400 ] && rm -f "$f"
+  done
+  for d in "$DATA"/run/tmp.*; do
+    [ -d "$d" ] || continue
+    T=$(stat -c %Y "$d" 2>/dev/null || echo 0)
+    [ "$T" != "0" ] && [ $((NOWP - T)) -gt 7200 ] && rm -rf "$d"
+  done
+  [ -f "$DATA/run/config.runtime.toml" ] && rm -f "$DATA/run/config.runtime.toml"
+  return 0
+}
+
+main() {  # main 在子 shell 中运行，$$ 是外层父 shell，必须取真实 pid。
   # 不能用 $(readlink /proc/self)：命令替换会 fork 临时进程，/proc/self 指向它，记下的 pid 恒错。
   # 用内建 read 在当前 shell 打开 /proc/self/stat，第一列才是本进程 pid。
   read -r SELFPID _ < /proc/self/stat 2>/dev/null
   [ -z "$SELFPID" ] && SELFPID=$$
+  prune_run
   # 诊断：被信号杀死时留证（正常不该出现）
   LOCKD="$DATA/run/start.lockd"
   # 只删自己的锁：没抢到锁的实例退出时若 rm -rf，会把持有者的锁删掉，
@@ -648,6 +671,7 @@ main() {
           log "DNS 已恢复应答，重新接管劫持"
           FOOPEN=0
           load_hijack
+          write_state
         fi
       else
         BAD=$((BAD+1))
@@ -656,11 +680,13 @@ main() {
           log "DNS 连续 $BAD 次无应答，fail-open 摘掉劫持（退回系统 DNS，防全机断网）"
           fw_clean
           FOOPEN=1
+          write_state
         fi
       fi
     fi
     if ! fw_active && [ "$HIJACK_ENABLE" = "1" ] && [ "$FOOPEN" = "0" ]; then
       load_hijack
+      write_state
     fi
     # 别家链被重建会冲掉我们插的那两条，每轮补回（只补自己，不动别家）
     if [ "$HIJACK_ENABLE" = "1" ] && [ "$FW" = "iptables" ] && [ "$FOOPEN" = "0" ]; then
@@ -680,6 +706,7 @@ main() {
       if ! start_mosdns; then
         log "重启失败，撤掉劫持避免断网"
         fw_clean
+        write_state
       fi
     fi
   done

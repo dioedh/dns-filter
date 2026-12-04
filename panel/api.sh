@@ -10,12 +10,15 @@ RUL=$DATA/rules
 RUN=$DATA/run
 MODDIR=${0%/*}/..
 LOG=/data/adb/dns-filter/log/dns-filter.log
-VER=v1.1.0
+# 版本号必须去 CR：module.prop 若是 CRLF，裸 \r 会进 JSON 字符串，浏览器 JSON.parse 直接失败（表现为“返回格式异常”）
+VER=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -1 | tr -d '\r')
+[ -n "$VER" ] || VER="-"
 
 mkdir -p "$RUN/blob" "$RUL"
 
 # ---------- 工具 ----------
-jstr() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n\t' '  '; }
+# jstr：转义反斜杠/引号，并把所有控制字符（\r \n \t）替换成空格，保证输出是单行合法 JSON
+jstr() { printf '%s' "$1" | tr -d '\r' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n\t' '  '; }
 json_ok()  { printf '{"ok":true,"data":%s}\n' "$1"; }
 json_err() { printf '{"ok":false,"msg":"%s"}\n' "$(jstr "$1")"; }
 
@@ -65,11 +68,26 @@ do_status() {
   UPD="-"
   [ -f "$RUL/block.txt" ] && UPD=$(date -r "$RUL/block.txt" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "-")
 
+  # 最近一次订阅拉取结果：失败数 > 0 时面板提示「规则可能为旧缓存」
+  SUBOK=0; SUBFAIL=0; SUBTIME="-"
+  if [ -f "$RUN/sub.stat" ]; then
+    SUBTIME=$(cut -d'|' -f1 "$RUN/sub.stat" 2>/dev/null)
+    SUBOK=$(cut -d'|' -f2 "$RUN/sub.stat" 2>/dev/null)
+    SUBFAIL=$(cut -d'|' -f3 "$RUN/sub.stat" 2>/dev/null)
+    [ -z "$SUBTIME" ] && SUBTIME="-"
+    case "$SUBOK" in ''|*[!0-9]*) SUBOK=0 ;; esac
+    case "$SUBFAIL" in ''|*[!0-9]*) SUBFAIL=0 ;; esac
+  fi
+
+  V6OK=0
+  ip6tables -t nat -S >/dev/null 2>&1 && V6OK=1
+
   CONFLICT=""
   [ -f "$RUN/state.json" ] && CONFLICT=$(sed -n 's/.*"conflict":"\([^"]*\)".*/\1/p' "$RUN/state.json" 2>/dev/null)
 
-  printf '{"ok":true,"data":{"ver":"%s","mosdns":%s,"hijack":%s,"conflict":"%s","block":%s,"whitelist":%s,"rejects":%s,"manual":%s,"subs":%s,"updated":"%s","sw":{"v6":%s,"doh_block":%s,"query_log":%s,"regex":%s,"strict":%s,"hours":%s,"auto_update":%s,"whitelist":%s,"blacklist":%s}}}\n' \
-    "$VER" "$MOS" "$HJ" "$(jstr "$CONFLICT")" "${BC:-0}" "${WC:-0}" "${RC:-0}" "${MC:-0}" "${SC:-0}" "$(jstr "$UPD")" \
+  printf '{"ok":true,"data":{"ver":"%s","mosdns":%s,"hijack":%s,"conflict":"%s","block":%s,"whitelist":%s,"rejects":%s,"manual":%s,"subs":%s,"updated":"%s","v6ok":%s,"subok":%s,"subfail":%s,"subtime":"%s","sw":{"v6":%s,"doh_block":%s,"query_log":%s,"regex":%s,"strict":%s,"hours":%s,"auto_update":%s,"whitelist":%s,"blacklist":%s}}}\n' \
+    "$VER" "$MOS" "$HJ" "$(jstr "$CONFLICT")" "${BC:-0}" "${WC:-0}" "${RC:-0}" "${MC:-0}" "${SC:-0}" "$(jstr "$UPD")" "$V6OK" \
+    "$SUBOK" "$SUBFAIL" "$(jstr "$SUBTIME")" \
     "${HIJACK_V6:-0}" "${HIJACK_DOH:-0}" "${HIJACK_LOG:-0}" "${HIJACK_RE:-0}" "${HIJACK_ST:-0}" "${HIJACK_HR:-0}" \
     "${HIJACK_AU:-1}" "${HIJACK_WL:-1}" "${HIJACK_BL:-1}"
 }
@@ -110,10 +128,12 @@ do_sub_list() {
 
 do_sub_add() {
   RAW=$(printf '%s' "$1" | b64d)
-  NAME=$(printf '%s' "$RAW" | cut -d'|' -f1 | tr -d '\r\n')
-  URL=$(printf '%s' "$RAW" | cut -d'|' -f2 | tr -d '\r\n ')
+  NAME=$(printf '%s' "$RAW" | cut -d'|' -f1 | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  URL=$(printf '%s' "$RAW" | cut -d'|' -f2 | tr -d '\r\n[:space:]')
   [ -z "$URL" ] && URL="$NAME" && NAME="订阅"
   case "$URL" in http://*|https://*) ;; *) json_err "只支持 http/https 链接"; return ;; esac
+  # URL 里带 | 会破坏 sub_list 的三段式结构（名字|链接|开关），直接剔除
+  URL=$(printf '%s' "$URL" | tr -d '|')
   [ ${#URL} -gt 1024 ] && { json_err "URL 过长"; return; }
   printf '%s|%s|1\n' "$(printf '%s' "$NAME" | tr '|' ' ')" "$URL" >> "$CFG/sub_list.txt"
   json_ok '{"added":1}'
@@ -121,13 +141,20 @@ do_sub_add() {
 
 do_sub_del() {
   valid_int "$1" || { json_err "参数非法"; return; }
+  [ "$1" -ge 1 ] || { json_err "参数非法"; return; }
+  [ -f "$CFG/sub_list.txt" ] || { json_err "订阅列表为空"; return; }
+  [ -n "$(sed -n "${1}p" "$CFG/sub_list.txt" 2>/dev/null)" ] || { json_err "该行不存在"; return; }
   T="$CFG/.sub.tmp"
-  sed "${1}d" "$CFG/sub_list.txt" > "$T" 2>/dev/null && mv -f "$T" "$CFG/sub_list.txt"
+  # sed 删除失败（例如越界/异常地址）时不能把空文件盖回去，否则整张订阅表会被清空
+  sed "${1}d" "$CFG/sub_list.txt" > "$T" 2>/dev/null || { rm -f "$T"; json_err "删除失败"; return; }
+  [ -s "$T" ] || [ "$(grep -c '' "$CFG/sub_list.txt")" -le 1 ] || { rm -f "$T"; json_err "删除失败"; return; }
+  mv -f "$T" "$CFG/sub_list.txt"
   json_ok '{"deleted":1}'
 }
 
 do_sub_toggle() {
   valid_int "$1" || { json_err "参数非法"; return; }
+  [ "$1" -ge 1 ] || { json_err "参数非法"; return; }
   L=$(sed -n "${1}p" "$CFG/sub_list.txt" 2>/dev/null)
   [ -z "$L" ] && { json_err "该行不存在"; return; }
   N=$(printf '%s' "$L" | cut -d'|' -f1)
@@ -155,7 +182,13 @@ new_job() {  # new_job <script> [args...]
 do_job_status() {
   valid_id "$1" || { json_err "任务ID非法"; return; }
   F="$RUN/job-$1.json"
-  if [ -f "$F" ]; then cat "$F"; else printf '{"ok":true,"data":{"state":"none"}}\n'; fi
+  if [ ! -f "$F" ]; then printf '{"ok":true,"data":{"state":"none"}}\n'; return; fi
+  # 任务文件是裸对象，必须补 ok/data 外壳，否则前端 r.data 永远 undefined，保存后空转到超时
+  J=$(cat "$F" 2>/dev/null)
+  case "$J" in
+    "{"*"}") printf '{"ok":true,"data":%s}\n' "$J" ;;
+    *) json_err "任务状态文件暂无有效内容" ;;
+  esac
 }
 
 do_apply()   { new_job "$MODDIR/bin/rulec.sh" --apply; }
@@ -231,10 +264,11 @@ do_blob_save() {
     b64d < "$SRC" | tr -d '\r' > "$T" 2>/dev/null
   fi
   rm -f "$SRC"
-  LINES=$(grep -c '' "$T" 2>/dev/null)
+  # 注意：不能叫 LINES —— 安卓 sh 是 mksh，LINES 是终端行数的特殊变量，赋值不生效（永远回 24）
+  NC=$(grep -c '' "$T" 2>/dev/null)
   chmod 644 "$T" 2>/dev/null
   mv -f "$T" "$DST"
-  json_ok "{\"saved\":1,\"lines\":${LINES:-0}}"
+  json_ok "{\"saved\":1,\"lines\":${NC:-0}}"
 }
 
 do_upstream_get() {
@@ -256,7 +290,9 @@ do_blob_cancel() {
 # ---------- 开关 ----------
 do_config_get() {
   read_sw
-  json_ok "{\"v6\":$HIJACK_V6,\"doh_block\":$HIJACK_DOH,\"query_log\":$HIJACK_LOG,\"regex\":$HIJACK_RE,\"strict\":$HIJACK_ST,\"hours\":${HIJACK_HR:-6},\"auto_update\":${HIJACK_AU:-1},\"whitelist\":${HIJACK_WL:-1},\"blacklist\":${HIJACK_BL:-1}}"
+  V6OK=0
+  ip6tables -t nat -S >/dev/null 2>&1 && V6OK=1
+  json_ok "{\"v6\":$HIJACK_V6,\"doh_block\":$HIJACK_DOH,\"query_log\":$HIJACK_LOG,\"regex\":$HIJACK_RE,\"strict\":$HIJACK_ST,\"hours\":${HIJACK_HR:-6},\"auto_update\":${HIJACK_AU:-1},\"whitelist\":${HIJACK_WL:-1},\"blacklist\":${HIJACK_BL:-1},\"v6ok\":$V6OK}"
 }
 
 do_config_set() {
@@ -277,6 +313,9 @@ do_config_set() {
       ;;
     *) json_err "未知开关"; return ;;
   esac
+  if [ "$KEY" != "SUB_UPDATE_HOURS" ]; then
+    { [ "$V" = "0" ] || [ "$V" = "1" ]; } || { json_err "开关只能是 0 或 1"; return; }
+  fi
   T="$CFG/.sw.tmp"
   if grep -q "^$KEY=" "$CFG/switches.conf" 2>/dev/null; then
     sed "s|^$KEY=.*|$KEY=$V|" "$CFG/switches.conf" > "$T" 2>/dev/null
@@ -299,6 +338,16 @@ do_log_tail() {
   [ -f "$F" ] || { json_ok '{"text":""}'; return; }
   TXT=$(tail -n "$N" "$F" 2>/dev/null | b64e)
   json_ok "{\"b64\":\"$TXT\"}"
+}
+
+# ---------- 面板前端自报错（只写日志，不改任何状态） ----------
+do_ui_log() {
+  L="$RUN/ui-error.log"
+  A=$(printf '%s' "$1" | tr -d '\r\n' | cut -c1-40)
+  M=$(printf '%s' "$2" | tr -d '\r\n' | cut -c1-300)
+  printf '%s act=%s msg=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${A:--}" "${M:--}" >> "$L" 2>/dev/null
+  tail -n 40 "$L" > "$RUN/.ui.tmp" 2>/dev/null && mv -f "$RUN/.ui.tmp" "$L" 2>/dev/null
+  json_ok '{"logged":1}'
 }
 
 # ---------- 分派 ----------
@@ -325,5 +374,6 @@ case "$1" in
   config.set)    do_config_set "$2" "$3" ;;
   log.tail)      do_log_tail "$2" "$3" ;;
   version)       json_ok "{\"ver\":\"$VER\"}" ;;
+  ui.log)        do_ui_log "$2" "$3" ;;
   *)             printf '{"ok":false,"msg":"unknown action"}\n'; exit 2 ;;
 esac

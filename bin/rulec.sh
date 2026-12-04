@@ -42,6 +42,16 @@ job_set() {
     > "$RUN/job-$JOBID.json"
 }
 
+# 任务状态文件会随每次保存/更新累积，只保留最近 5 个，其余按修改时间清掉
+job_prune() {
+  ls -t "$RUN"/job-*.json 2>/dev/null | tail -n +6 | while IFS= read -r F; do
+    # 正在运行的别删
+    case "$F" in *"job-$JOBID.json") continue ;; esac
+    rm -f "$F"
+  done
+  return 0
+}
+
 # ---------- 订阅拉取 ----------
 fetch_one() {
   U="$1"; O="$2"; T="$O.part"
@@ -79,13 +89,17 @@ fetch_all() {
     if [ "$EN" = "0" ]; then IDX=$((IDX+1)); continue; fi
     # 失败保留旧缓存，绝不清空已有规则
     if fetch_one "$URL" "$RUN/sub/$IDX.list"; then
-      OK=$((OK+1)); log "订阅 #$IDX 拉取成功 $(grep -c '' "$RUN/sub/$IDX.list" 2>/dev/null) 行"
+      N=$(grep -c '' "$RUN/sub/$IDX.list" 2>/dev/null)
+      [ -z "$N" ] && N=0
+      OK=$((OK+1)); log "订阅 #$IDX 拉取成功 $N 行"
     else
       FAIL=$((FAIL+1)); log "订阅 #$IDX 拉取失败，沿用缓存"
     fi
     IDX=$((IDX+1))
   done < "$CFG/sub_list.txt"
   echo "$OK/$FAIL" > "$RUN/sub.last"
+  # 记录最近一次拉取结果，供面板显示「订阅可能为旧缓存」
+  printf '%s|%s|%s\n' "$(date '+%Y-%m-%d %H:%M')" "$OK" "$FAIL" > "$RUN/sub.stat"
 }
 
 # ---------- 归一化 ----------
@@ -149,6 +163,13 @@ normalize() {
 # ---------- 主流程 ----------
 main() {
   job_set running "编译中"
+  # 清掉上次中断留下的临时目录（超过 1 小时），防止几十 MB 永久占位
+  NOWTS=$(date +%s)
+  for d in "$RUN"/tmp.*; do
+    [ -d "$d" ] || continue
+    T=$(stat -c %Y "$d" 2>/dev/null || echo 0)
+    [ "$T" != "0" ] && [ $((NOWTS - T)) -gt 3600 ] && rm -rf "$d"
+  done
   TMPD=$RUN/tmp.$$
   rm -rf "$TMPD"; mkdir -p "$TMPD"
 
@@ -257,15 +278,21 @@ main() {
 
   if [ "$APPLY" = "1" ]; then
     if reload_mosdns; then
+      rm -f "$RUL/block.txt.bak"   # 成功即删备份，否则永久多占一份完整规则（11MB 级）
       job_set done "已应用：$CNT 条"
+      job_prune
     else
       [ -f "$RUL/block.txt.bak" ] && cp -f "$RUL/block.txt.bak" "$RUL/block.txt"
+      rm -f "$RUL/block.txt.bak"
       log "重载失败，已回滚"
       job_set fail "重载失败，已回滚"
+      job_prune
       return 1
     fi
   else
+    rm -f "$RUL/block.txt.bak"
     job_set done "已编译：$CNT 条"
+    job_prune
   fi
 }
 
@@ -303,7 +330,7 @@ if ! mkdir "$LOCKDIR" 2>/dev/null; then
     exit 1
   fi
 fi
-trap 'rmdir "$LOCKDIR" 2>/dev/null' EXIT
+trap '[ -n "$TMPD" ] && rm -rf "$TMPD" 2>/dev/null; rmdir "$LOCKDIR" 2>/dev/null' EXIT
 
 [ "$FETCH" = "1" ] && fetch_all
 main
