@@ -13,7 +13,7 @@ MAXREJ=524288
 
 mkdir -p "$RUL" "$RUN/sub"
 
-STRICT_RULES=1; ENABLE_REGEX=0; MAX_RULES=0; SUB_TIMEOUT=8
+STRICT_RULES=1; ENABLE_REGEX=0; MAX_RULES=0; SUB_TIMEOUT=45
 [ -f "$CFG/switches.conf" ] && . "$CFG/switches.conf"
 
 JOBID=""
@@ -53,25 +53,60 @@ job_prune() {
 }
 
 # ---------- 订阅拉取 ----------
-fetch_one() {
-  U="$1"; O="$2"; T="$O.part"
+# 默认直连；直连拉不了，再借本机已监听的 HTTP 代理端口重试。
+# 原因：设备跑着 mihomo/clash 之类透明代理时，系统 DNS 会把域名解析成 fake-ip
+# （198.18.0.0/15），而 root 进程的 TCP 不被代理接管，直连 fake-ip 必然超时。
+CURL_PROXY=""
+detect_proxy() {
+  command -v curl >/dev/null 2>&1 || return 0
+  for P in 7890 7891 7892 7893 1080 10808 20171; do
+    if netstat -lnt 2>/dev/null | grep -q "127\.0\.0\.1:$P "; then
+      CURL_PROXY="http://127.0.0.1:$P"
+      log "备用拉取通道：本机代理 127.0.0.1:$P"
+      return 0
+    fi
+  done
+  log "备用拉取通道：本机无可用代理端口"
+}
+
+try_dl() {   # try_dl <超时秒> <1=走代理 0=直连>
   rm -f "$T"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -m "$SUB_TIMEOUT" -A "DNSFilter/1.0" "$U" -o "$T" 2>/dev/null
+    if [ "$2" = "1" ] && [ -n "$CURL_PROXY" ]; then
+      curl -fsSL -m "$1" --connect-timeout 8 -A "DNSFilter/1.0" -x "$CURL_PROXY" -o "$T" "$U" 2>/dev/null
+    else
+      curl -fsSL -m "$1" --connect-timeout 8 -A "DNSFilter/1.0" -o "$T" "$U" 2>/dev/null
+    fi
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -T "$SUB_TIMEOUT" -O "$T" "$U" 2>/dev/null
+    wget -q -T "$1" -O "$T" "$U" 2>/dev/null
   else
     return 2
   fi
   RC=$?
-  if [ $RC -eq 0 ] && [ -s "$T" ] && ! head -c 200 "$T" | grep -qi '<!doctype html'; then
-    mv -f "$T" "$O"; return 0
+  [ $RC -eq 0 ] && [ -s "$T" ] && ! head -c 200 "$T" | grep -qi '<!doctype html'
+}
+
+fetch_one() {
+  U="$1"; O="$2"; T="$O.part"
+  # 1) 先直连，连接超时 8 秒，fake-ip 环境会快速失败，不拖时间
+  if try_dl 20 0; then mv -f "$T" "$O"; return 0; fi
+  rm -f "$T"
+  # 2) 直连拉不了，再走本机代理（大文件源给足超时，失败再补一次）
+  if [ -n "$CURL_PROXY" ]; then
+    if try_dl 120 1; then mv -f "$T" "$O"; return 0; fi
+    rm -f "$T"; sleep 2
+    if try_dl 90 1; then mv -f "$T" "$O"; return 0; fi
+    rm -f "$T"; return 1
   fi
+  # 3) 没有可用代理，直连再试一次
+  sleep 2
+  if try_dl 60 0; then mv -f "$T" "$O"; return 0; fi
   rm -f "$T"; return 1
 }
 
 fetch_all() {
   [ -f "$CFG/sub_list.txt" ] || return 0
+  detect_proxy
   IDX=0; OK=0; FAIL=0
   while IFS='|' read -r NAME URL EN; do
     # 注释行必须整体跳过：曾因示例链接写在注释里被误当真实订阅拉取
