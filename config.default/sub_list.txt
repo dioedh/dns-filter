@@ -1,6 +1,13 @@
-AdGuard 官方 DNS 过滤 | https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt | 1
 # ── 订阅链接列表 ──
 # 格式：名称|URL|启用(1开 0关)，每行一条
 # 支持：AdGuard Filter / 纯域名列表 / hosts
 # 以 # 开头的行是注释，不会被拉取
-# 想加自己的订阅，照上面第一行的格式写一行即可
+# 想加自己的订阅，照下面任意一行的格式写一行即可
+# 注释集中写在上方：夹在条目中间会让缓存编号跳号（run/sub/N.list）
+AdGuard 官方 DNS 过滤|https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt|1
+AdGuard DNS filter|https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt|1
+AdGuard 中文规则|https://raw.githubusercontent.com/leaderwind/adguard-rules-cn-subscribe/main/dist/adguard-android.txt?v=1|1
+HaGeZi Ultimate|https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt|1
+HaGeZi Pro|https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt|1
+GOODBYEADS|https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt|1
+URLHaus 恶意网址|https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt|1

@@ -3,6 +3,8 @@
 # 作用：按需启动本地面板，然后用浏览器打开
 
 MODDIR=${0%/*}
+# 以相对路径/软链被调用时 ${0%/*} 得不到模块目录，回退到固定安装路径
+[ -d "$MODDIR/panel" ] || MODDIR=/data/adb/modules/dns-filter
 DATA=/data/adb/dns-filter
 PORT=8099
 # busybox 位置因 Magisk / KernelSU / Magisk alpha 而不同，逐个探测
@@ -52,22 +54,37 @@ else
     kill -9 "$HOLDER" 2>/dev/null
     kill -9 "$(cat "$RUN/httpd.pid" 2>/dev/null)" 2>/dev/null
     sleep 1
-  elif netstat -lnt 2>/dev/null | grep -q ":$PORT "; then
+  elif netstat -lnt 2>/dev/null | grep ":$PORT " | grep -qv TIME_WAIT; then
+    # toybox netstat -l 会把 TIME_WAIT 也列进来，必须排除，否则刚关过面板就误报占用
     echo "端口 $PORT 已被其它程序占用，面板无法启动"
     log "端口被占用"
     exit 1
   fi
   # 清掉可能残留的 pid 记录，避免下次误判
   rm -f "$RUN/httpd.pid"
-  $BB httpd -p 127.0.0.1:$PORT -h "$MODDIR/panel" >/dev/null 2>&1 &
-  echo $! > "$RUN/httpd.pid"
-  sleep 1
-  if probe_panel; then
+  # 必须 setsid 脱离当前会话：action.sh 退出后 SIGHUP 会带走普通后台子进程
+  setsid $BB httpd -p 127.0.0.1:$PORT -h "$MODDIR/panel" >/dev/null 2>&1 &
+  # 注意：busybox httpd 会 daemonize，$! 拿到的是立即退出的父进程，不能当 pid 用
+  i=0; OK=0
+  while [ $i -lt 10 ]; do
+    sleep 0.5
+    if probe_panel; then OK=1; break; fi
+    i=$((i+1))
+  done
+  if [ "$OK" = "1" ]; then
+    # 从端口反查真实监听进程，回写 pid 文件，供 TTL 守护精确关闭
+    RPID=$(netstat -lntp 2>/dev/null | grep ":$PORT " | grep -v TIME_WAIT | sed -n 's/.* \([0-9]\{1,\}\)\/.*/\1/p' | head -n1)
+    [ -n "$RPID" ] && echo "$RPID" > "$RUN/httpd.pid"
     echo "面板已启动：http://127.0.0.1:$PORT/  (pid=$(cat "$RUN/httpd.pid" 2>/dev/null))"
     log "httpd 启动 pid=$(cat "$RUN/httpd.pid" 2>/dev/null)"
   else
     echo "面板启动失败，请查看日志"
-    log "httpd 启动失败"
+    log "httpd 启动失败（等待 $i 次探测后仍不可达）"
+    for p in $(pidof busybox 2>/dev/null) $(pidof httpd 2>/dev/null); do
+      C=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+      case "$C" in *httpd*"$PORT"*) kill -9 "$p" 2>/dev/null ;; esac
+    done
+    rm -f "$RUN/httpd.pid"
     exit 1
   fi
 fi

@@ -2,6 +2,28 @@
 
 > 版本规则：每次更新升一个小版本，第三段只用一位数字（1.1.9 之后是 1.2.0，不会出现 1.1.10）。
 
+## v1.2.4
+
+**变更**
+
+- 内置默认订阅从 1 条扩到 7 条：AdGuard 官方 DNS 过滤、AdGuard DNS filter、AdGuard 中文规则、HaGeZi Ultimate、HaGeZi Pro、GOODBYEADS、URLHaus 恶意网址，全部默认启用。新装或清数据重装后直接带出，不用再手工添加
+- 模板注释统一收到条目上方，避免注释夹在条目中间导致 `run/sub/N.list` 缓存编号跳号
+- 说明：内置的是订阅地址本身，规则仍需联网拉取；拉不到时沿用已有缓存，状态页会标出成功/失败条数
+
+**修复（面板启动）**
+
+- busybox httpd 会 daemonize，原来的 `$!` 拿到的是立即退出的父进程，写进 `run/httpd.pid` 就是脏 pid；改为启动后从端口反查真实监听进程回写
+- 点「操作」偶报「面板启动失败」：原来只等 1 秒就探测，改为最多 5 秒（10×0.5s）重试；失败时按 cmdline 杀掉本模块 httpd 并清 pid
+- 刚关过面板马上再开会被误判「端口被占用」：toybox `netstat -l` 会列出 TIME_WAIT，判定已排除
+- httpd 改用 `setsid` 脱离会话启动，避免 action.sh 退出时被 SIGHUP 带走
+- `MODDIR` 增加兜底：以相对路径/软链调用时回退到固定安装路径## v1.2.0
+
+**变更**
+
+- 内置默认订阅从 1 条扩到 7 条：AdGuard 官方 DNS 过滤、AdGuard DNS filter、AdGuard 中文规则、HaGeZi Ultimate、HaGeZi Pro、GOODBYEADS、URLHaus 恶意网址，全部默认启用。新装或清数据重装后直接带出，不用再手工添加
+- 模板注释统一收到条目上方，避免注释夹在条目中间导致 `run/sub/N.list` 缓存编号跳号
+- 说明：内置的是订阅地址本身，规则仍需联网拉取；拉不到时沿用已有缓存，状态页会标出成功/失败条数
+
 ## v1.1.9
 
 **修复**
