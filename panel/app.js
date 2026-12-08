@@ -25,7 +25,7 @@ function fail(msg) { showErr(msg); throw new Error(msg); }
 /* 出错时把“哪个接口、拿到什么”回传到设备日志，便于定位；失败静默，不影响界面 */
 function reportFailure(action, msg) {
   try {
-    const body = ['ui.log', b64encode(String(action || '-')), b64encode(String(msg || '-'))].join('\n');
+    const body = ['ui.log', b64encode(String(action || 'unknown')), b64encode(String(msg || '-'))].join('\n');
     fetch('/cgi-bin/api', { method: 'POST', body, cache: 'no-store', keepalive: true,
       headers: { 'Content-Type': 'text/plain;charset=UTF-8' } });
   } catch (e) { /* 忽略 */ }

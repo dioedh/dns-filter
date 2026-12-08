@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # DNS Filter - 启动与守护
-# 要点：冲突只读探测 + 自动让路；nft 优先/iptables 回退；只加自己的链，追加到链尾不抢位置
+# 要点：冲突只读探测 + 强制接管 53 入口；nft 优先/iptables 回退；串联时移除别家 53→1053 并把自身 53→5353 置于其位置
 
 case "$0" in
   */*) MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd);;
@@ -166,8 +166,9 @@ fw_active() {
   case "$FW" in
     nft) nft list table inet dnsfilter >/dev/null 2>&1 ;;
     iptables)
-      # 规则可能插在别家链首，OUTPUT 里不一定有 -j DNSFILTER；遍历 OUTPUT 及所有跳转链找自有规则
-      for _c in OUTPUT $(iptables -t nat -S OUTPUT 2>/dev/null | sed -n 's/.*-j \([A-Za-z0-9_-][A-Za-z0-9_-]*\).*/\1/p'); do
+      # 规则可能插在别家链（AE_OUT / sla_lte_dns_dnat 等），不一定挂在 OUTPUT 直连跳转上，
+      # 因此直接遍历 nat 表所有自定义链；认不出会导致看门狗每轮重复 load_hijack 刷日志
+      for _c in $(iptables -t nat -S 2>/dev/null | sed -n 's/^-N \([^ ]\{1,\}\)$/\1/p'); do
         iptables -t nat -C "$_c" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 && return 0
       done
       return 1 ;;
@@ -220,13 +221,30 @@ load_hijack() {
         done
         iptables -t nat -F DNSFILTER 2>/dev/null
         iptables -t nat -X DNSFILTER 2>/dev/null
-        # 追加链尾：只加自己一条 udp 53→5353。不插链首、不插 tcp 放行、不删别家规则。
-        # 链里已有别家的 53 兜底规则时，本模块排在它后面，让别家先命中（共存优先）。
+        # 强制接管：先清掉自己的旧 udp/tcp 规则，保证幂等
         while iptables -t nat -C "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
           iptables -t nat -D "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
         done
-        iptables -t nat -A "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
-        log "已在 $CH 链尾追加（udp 53→5353），不抢位置、不插 tcp 放行、不删别家规则"
+        while iptables -t nat -C "$CH" -p tcp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1; do
+          iptables -t nat -D "$CH" -p tcp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null || break
+        done
+        # 目标位置：别家把 53 钉到的重定向（1053）之前；没有则取 tcp 全量重定向（7892）之前
+        POS=$(iptables -t nat -S "$CH" 2>/dev/null | awk '/--to-ports 1053/ {print NR-1; exit}')
+        [ -z "$POS" ] && POS=$(iptables -t nat -S "$CH" 2>/dev/null | awk '/--to-ports 7892/ {print NR-1; exit}')
+        # 关键：链内若存在别家的 53→1053 且排在本模块之前，iptables 先匹配先赢，
+        # 本模块的 53→5353 将永不命中（实测:mosdns rejects 长期零增长）。必须移除后接管入口。
+        RM=0
+        while iptables -t nat -D "$CH" -p udp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null; do RM=$((RM + 1)); done
+        while iptables -t nat -D "$CH" -p tcp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null; do RM=$((RM + 1)); done
+        if [ -n "$POS" ]; then
+          iptables -t nat -I "$CH" "$POS" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+          iptables -t nat -I "$CH" "$((POS + 1))" -p tcp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+          log "已接管 $CH 第 $POS 位：udp/tcp 53→5353（移除别家 53→1053 共 $RM 条）"
+        else
+          iptables -t nat -A "$CH" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+          iptables -t nat -A "$CH" -p tcp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+          log "已接管 $CH 链尾：udp/tcp 53→5353（链内无更早的 53 重定向，移除别家 $RM 条）"
+        fi
       else
         # 兜底：没有可串联的别家链，才建自建链（追加链尾给别家让路）
         iptables -t nat -N DNSFILTER 2>/dev/null
@@ -343,14 +361,35 @@ check_sub_update() {
   [ -f "$DATA/rules/block.txt" ] && LAST=$(stat -c %Y "$DATA/rules/block.txt" 2>/dev/null)
   LAST=${LAST:-0}
   [ $((NOW - LAST)) -ge $((H * 3600)) ] || return 0
-  [ -f "$DATA/run/subupdate.lock" ] && return 0
-  : > "$DATA/run/subupdate.lock"
+  LOCK="$DATA/run/subupdate.lock"
+  if [ -f "$LOCK" ]; then
+    # 锁只按时间判定：拉订阅最长约 5 分钟，超过阈值一律视为残留（被 kill / 重装 / 热重启都不会清锁）
+    LT=$(stat -c %Y "$LOCK" 2>/dev/null); LT=${LT:-0}
+    STALE=1200
+    if [ $((NOW - LT)) -lt "$STALE" ]; then
+      return 0
+    fi
+    log "订阅锁已残留 $(((NOW - LT) / 60)) 分钟（阈值 $((STALE / 60)) 分），自动清除后重试"
+    rm -f "$LOCK"
+  fi
+  : > "$LOCK"
   log "订阅自动更新：距上次 $(((NOW - LAST) / 3600)) 小时（周期 ${H}h），开始拉取"
   (
     sh "$MODDIR/bin/rulec.sh" --apply >/dev/null 2>&1
     rm -f "$DATA/run/subupdate.lock"
     log "订阅自动更新完成，拦截规则 $(grep -c '' "$DATA/rules/block.txt" 2>/dev/null) 条"
   ) &
+}
+
+# 清理遗留任务文件：面板每次操作生成 run/job-*.json，正常结束会删；
+# 面板被关/kill 会残留，超过 24 小时的一律清掉（旧版本实测留有 5 个 12-05 的僵尸文件）
+cleanup_stale_jobs() {
+  T=$(date +%s 2>/dev/null); [ -n "$T" ] || return 0
+  for f in "$DATA/run/job-"*.json; do
+    [ -f "$f" ] || continue
+    M=$(stat -c %Y "$f" 2>/dev/null); M=${M:-0}
+    [ $((T - M)) -gt 86400 ] && rm -f "$f"
+  done
 }
 
 # ---------- mosdns ----------
@@ -656,6 +695,7 @@ main() {  # main 在子 shell 中运行，$$ 是外层父 shell，必须取真�
     if [ $((LOOP % 12)) -eq 0 ]; then
       check_upstream_change
       check_sub_update
+      cleanup_stale_jobs
     fi
     # pid 变化（rulec 重载/正常重启）时重置计数，避免重载窗口被误判成故障
     PID_NOW=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)
@@ -696,8 +736,13 @@ main() {  # main 在子 shell 中运行，$$ 是外层父 shell，必须取真�
         while iptables -t nat -C OUTPUT -p udp --dport 53 -j DNSFILTER >/dev/null 2>&1; do
           iptables -t nat -D OUTPUT -p udp --dport 53 -j DNSFILTER 2>/dev/null || break
         done
-        iptables -t nat -C "$CH2" -p udp --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 || \
-          iptables -t nat -A "$CH2" -p udp --dport 53 -j REDIRECT --to-ports 5353 2>/dev/null
+        # 别家链被重建会冲掉或前移我们的规则：只要 53 的第一条重定向不是 5353，立即重排
+        # 只看「53 的重定向」规则：链首那批 -d 指定 IP 的 RETURN 属放行，不算抢入口
+        FIRST53=$(iptables -t nat -S "$CH2" 2>/dev/null | awk '/--dport 53/ && /REDIRECT/ {print; exit}')
+        case "$FIRST53" in
+          *"to-ports 5353"*) : ;;
+          *) load_hijack ;;
+        esac
       fi
     fi
     PID=$(cat "$DATA/run/mosdns.pid" 2>/dev/null)

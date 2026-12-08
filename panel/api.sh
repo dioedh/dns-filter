@@ -79,14 +79,20 @@ do_status() {
     case "$SUBFAIL" in ''|*[!0-9]*) SUBFAIL=0 ;; esac
   fi
 
-  V6OK=0
-  ip6tables -t nat -S >/dev/null 2>&1 && V6OK=1
+  # v6 三态：off=开关关；on-unavailable=开了但没有生效规则（如 ip6tables 不可用）；on-active=规则在位
+  if [ "${HIJACK_V6:-0}" != "1" ]; then
+    V6OK=0; V6ST="off"
+  elif ip6tables -t nat -S 2>/dev/null | grep -q 'to-ports 5353'; then
+    V6OK=1; V6ST="on-active"
+  else
+    V6OK=0; V6ST="on-unavailable"
+  fi
 
   CONFLICT=""
   [ -f "$RUN/state.json" ] && CONFLICT=$(sed -n 's/.*"conflict":"\([^"]*\)".*/\1/p' "$RUN/state.json" 2>/dev/null)
 
-  printf '{"ok":true,"data":{"ver":"%s","mosdns":%s,"hijack":%s,"conflict":"%s","block":%s,"whitelist":%s,"rejects":%s,"manual":%s,"subs":%s,"updated":"%s","v6ok":%s,"subok":%s,"subfail":%s,"subtime":"%s","sw":{"v6":%s,"doh_block":%s,"query_log":%s,"regex":%s,"strict":%s,"hours":%s,"auto_update":%s,"whitelist":%s,"blacklist":%s}}}\n' \
-    "$VER" "$MOS" "$HJ" "$(jstr "$CONFLICT")" "${BC:-0}" "${WC:-0}" "${RC:-0}" "${MC:-0}" "${SC:-0}" "$(jstr "$UPD")" "$V6OK" \
+  printf '{"ok":true,"data":{"ver":"%s","mosdns":%s,"hijack":%s,"conflict":"%s","block":%s,"whitelist":%s,"rejects":%s,"manual":%s,"subs":%s,"updated":"%s","v6":"%s","v6ok":%s,"subok":%s,"subfail":%s,"subtime":"%s","sw":{"v6":%s,"doh_block":%s,"query_log":%s,"regex":%s,"strict":%s,"hours":%s,"auto_update":%s,"whitelist":%s,"blacklist":%s}}}\n' \
+    "$VER" "$MOS" "$HJ" "$(jstr "$CONFLICT")" "${BC:-0}" "${WC:-0}" "${RC:-0}" "${MC:-0}" "${SC:-0}" "$(jstr "$UPD")" "$V6ST" "$V6OK" \
     "$SUBOK" "$SUBFAIL" "$(jstr "$SUBTIME")" \
     "${HIJACK_V6:-0}" "${HIJACK_DOH:-0}" "${HIJACK_LOG:-0}" "${HIJACK_RE:-0}" "${HIJACK_ST:-0}" "${HIJACK_HR:-0}" \
     "${HIJACK_AU:-1}" "${HIJACK_WL:-1}" "${HIJACK_BL:-1}"
@@ -290,9 +296,14 @@ do_blob_cancel() {
 # ---------- 开关 ----------
 do_config_get() {
   read_sw
-  V6OK=0
-  ip6tables -t nat -S >/dev/null 2>&1 && V6OK=1
-  json_ok "{\"v6\":$HIJACK_V6,\"doh_block\":$HIJACK_DOH,\"query_log\":$HIJACK_LOG,\"regex\":$HIJACK_RE,\"strict\":$HIJACK_ST,\"hours\":${HIJACK_HR:-6},\"auto_update\":${HIJACK_AU:-1},\"whitelist\":${HIJACK_WL:-1},\"blacklist\":${HIJACK_BL:-1},\"v6ok\":$V6OK}"
+  if [ "${HIJACK_V6:-0}" != "1" ]; then
+    V6OK=0; V6ST="off"
+  elif ip6tables -t nat -S 2>/dev/null | grep -q 'to-ports 5353'; then
+    V6OK=1; V6ST="on-active"
+  else
+    V6OK=0; V6ST="on-unavailable"
+  fi
+  json_ok "{\"v6\":$HIJACK_V6,\"v6_state\":\"$V6ST\",\"doh_block\":$HIJACK_DOH,\"query_log\":$HIJACK_LOG,\"regex\":$HIJACK_RE,\"strict\":$HIJACK_ST,\"hours\":${HIJACK_HR:-6},\"auto_update\":${HIJACK_AU:-1},\"whitelist\":${HIJACK_WL:-1},\"blacklist\":${HIJACK_BL:-1},\"v6ok\":$V6OK}"
 }
 
 do_config_set() {
@@ -345,7 +356,13 @@ do_ui_log() {
   L="$RUN/ui-error.log"
   A=$(printf '%s' "$1" | tr -d '\r\n' | cut -c1-40)
   M=$(printf '%s' "$2" | tr -d '\r\n' | cut -c1-300)
-  printf '%s act=%s msg=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${A:--}" "${M:--}" >> "$L" 2>/dev/null
+  # 空占位统一成可读标记，并补 UA，避免再出现「act=- msg=-」这种无从定位的记录
+  [ -z "$A" ] && A="(空act)"
+  [ "$A" = "-" ] && A="(空act)"
+  [ -z "$M" ] && M="(空msg)"
+  [ "$M" = "-" ] && M="(空msg)"
+  UA=$(printf '%s' "${HTTP_USER_AGENT:-none}" | tr -d '\r\n' | cut -c1-40)
+  printf '%s act=%s ua=%s msg=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$A" "$UA" "$M" >> "$L" 2>/dev/null
   tail -n 40 "$L" > "$RUN/.ui.tmp" 2>/dev/null && mv -f "$RUN/.ui.tmp" "$L" 2>/dev/null
   json_ok '{"logged":1}'
 }
