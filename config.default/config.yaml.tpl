@@ -43,16 +43,16 @@ __UPSTREAM_LIST__
     type: udp_server
     args:
       entry: main
-      listen: "127.0.0.1:5353"
+      listen: "127.0.0.1:15533"
 
   - tag: udp_server6
     type: udp_server
     args:
       entry: main
-      listen: "[::1]:5353"
+      listen: "[::1]:15533"
 
   - tag: tcp_server
     type: tcp_server
     args:
       entry: main
-      listen: "127.0.0.1:5353"
+      listen: "127.0.0.1:15533"

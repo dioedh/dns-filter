@@ -82,7 +82,7 @@ do_status() {
   # v6 三态：off=开关关；on-unavailable=开了但没有生效规则（如 ip6tables 不可用）；on-active=规则在位
   if [ "${HIJACK_V6:-0}" != "1" ]; then
     V6OK=0; V6ST="off"
-  elif ip6tables -t nat -S 2>/dev/null | grep -q 'to-ports 5353'; then
+  elif ip6tables -t nat -S 2>/dev/null | grep -q 'to-ports 15533'; then
     V6OK=1; V6ST="on-active"
   else
     V6OK=0; V6ST="on-unavailable"
@@ -298,7 +298,7 @@ do_config_get() {
   read_sw
   if [ "${HIJACK_V6:-0}" != "1" ]; then
     V6OK=0; V6ST="off"
-  elif ip6tables -t nat -S 2>/dev/null | grep -q 'to-ports 5353'; then
+  elif ip6tables -t nat -S 2>/dev/null | grep -q 'to-ports 15533'; then
     V6OK=1; V6ST="on-active"
   else
     V6OK=0; V6ST="on-unavailable"

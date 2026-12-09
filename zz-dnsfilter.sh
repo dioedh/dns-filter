@@ -3,7 +3,7 @@
 # 职责：仅在模块自身看门狗不在时兜底拉起 service.sh，并维护 iptables 兜底规则。
 # 不再直接启动或 kill mosdns：单实例、自愈、fail-open 全由模块 service.sh 负责，
 # 旧版「多实例就 kill -9 全部重建」会与模块看门狗互杀，形成重启循环（已废弃）。
-# 链路：UDP53 -> mosdns5353(广告拦截) -> 上游严格跟随系统 DNS（不用固定端口）
+# 链路：UDP53 -> mosdns15533(广告拦截) -> 上游严格跟随系统 DNS（不用固定端口）
 #       TCP53 不接管，交回系统或别家模块
 sleep 25
 DATA=/data/adb/dns-filter
