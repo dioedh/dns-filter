@@ -22,11 +22,13 @@ document.addEventListener('click', e => {
   if (b) hideErr();
 });
 function fail(msg) { showErr(msg); throw new Error(msg); }
+/* 面板令牌：action.sh 每次开面板生成，随地址栏 ?t= 带进来；接口缺它一律 403 */
+const TOKEN = (new URLSearchParams(location.search).get('t') || '').replace(/[^a-z0-9]/g, '');
 /* 出错时把“哪个接口、拿到什么”回传到设备日志，便于定位；失败静默，不影响界面 */
 function reportFailure(action, msg) {
   try {
     const body = ['ui.log', b64encode(String(action || 'unknown')), b64encode(String(msg || '-'))].join('\n');
-    fetch('/cgi-bin/api', { method: 'POST', body, cache: 'no-store', keepalive: true,
+    fetch('/cgi-bin/api?t=' + TOKEN, { method: 'POST', body, cache: 'no-store', keepalive: true,
       headers: { 'Content-Type': 'text/plain;charset=UTF-8' } });
   } catch (e) { /* 忽略 */ }
 }
@@ -36,7 +38,7 @@ async function api(action, ...args) {
   const body = [action].concat(args.map(a => b64encode(String(a)))).join('\n');
   let resp;
   try {
-    resp = await fetch('/cgi-bin/api', {
+    resp = await fetch('/cgi-bin/api?t=' + TOKEN, {
       method: 'POST',
       body: body,
       cache: 'no-store',

@@ -40,4 +40,4 @@ if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
   kill "$PID" 2>/dev/null
   echo "$(date '+%Y-%m-%d %H:%M:%S') [action] 面板 TTL 到期，已关闭 pid=$PID" >> "$LOG"
 fi
-rm -f "$RUN/httpd.pid" "$RUN/ttl.pid"
+rm -f "$RUN/httpd.pid" "$RUN/ttl.pid" "$RUN/httpd.token"

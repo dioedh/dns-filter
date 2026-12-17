@@ -38,6 +38,15 @@ if [ -n "$REF" ]; then
   esac
 fi
 
+# 令牌校验：回环地址不等于可信来源——同机任意 App 都能连 127.0.0.1:8099。
+# 令牌由 action.sh 每次开面板时生成，落盘在 0700 的 run 目录，外部进程拿不到。
+TK=$(cat "$RUN/httpd.token" 2>/dev/null | tr -d '\r\n')
+QS=${QUERY_STRING:-}
+QT=${QS#*t=}
+[ "$QT" = "$QS" ] && QT=""
+QT=${QT%%&*}
+[ -n "$TK" ] && [ "$QT" = "$TK" ] || emit_deny "unauthorized: 令牌缺失或不符，请从面具里点「操作」重新打开面板"
+
 # 只接受 POST
 [ "${REQUEST_METHOD:-GET}" = "POST" ] || emit_deny "method not allowed" 400
 

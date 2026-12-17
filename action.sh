@@ -1,8 +1,9 @@
 #!/system/bin/sh
+umask 022   # 面板进程也按 umask 定权限，不靠调用方（§21.1）
 # DNS Filter - 面具「操作」按钮入口
 # 作用：按需启动本地面板，然后用浏览器打开
 
-MODDIR=${0%/*}
+: "${MODDIR:=${0%/*}}"
 # 以相对路径/软链被调用时 ${0%/*} 得不到模块目录，回退到固定安装路径
 [ -d "$MODDIR/panel" ] || MODDIR=/data/adb/modules/dns-filter
 DATA=/data/adb/dns-filter
@@ -33,15 +34,28 @@ probe_panel() {
   [ "$CODE" = "200" ]
 }
 
+# 面板地址只在这一处拼：令牌必须进地址，缺了它接口一律 403。
+# 已经在跑的面板也读同一个令牌文件，令牌丢了就地补一个（CGI 每次请求现读文件）。
+panel_url() {
+  TOKEN=$(cat "$RUN/httpd.token" 2>/dev/null)
+  if [ -z "$TOKEN" ]; then
+    TOKEN=$($BB tr -dc 'a-z0-9' < /dev/urandom 2>/dev/null | $BB head -c 24)
+    [ -n "$TOKEN" ] || TOKEN=$(date +%s)
+    printf '%s' "$TOKEN" > "$RUN/httpd.token"
+    chmod 600 "$RUN/httpd.token" 2>/dev/null
+  fi
+  echo "http://127.0.0.1:$PORT/?t=$TOKEN&v=$(date +%s)"
+}
+
 PID=$(cat "$RUN/httpd.pid" 2>/dev/null)
 # pid 号可能已被系统回收给别的进程，必须确认它确实是 httpd 才认
 if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && grep -qa httpd "/proc/$PID/cmdline" 2>/dev/null && probe_panel; then
-  echo "面板已在运行：http://127.0.0.1:$PORT/"
+  echo "面板已在运行：$(panel_url)"
 elif probe_panel; then
   # 端口上已是本模块面板，找回 pid 复用
   RPID=$(netstat -lntp 2>/dev/null | grep ":$PORT " | grep -v TIME_WAIT | sed -n 's/.* \([0-9]\{1,\}\)\/.*/\1/p' | head -n1)
   [ -n "$RPID" ] && echo "$RPID" > "$RUN/httpd.pid"
-  echo "面板已在运行：http://127.0.0.1:$PORT/"
+  echo "面板已在运行：$(panel_url)"
 else
   # 端口有监听但页面不响应：若是本模块自己的 httpd 僵死，杀掉重起；否则让路
   HOLDER=""
@@ -62,6 +76,9 @@ else
   fi
   # 清掉可能残留的 pid 记录，避免下次误判
   rm -f "$RUN/httpd.pid"
+  # 面板令牌：每次开面板现生成，写在 0700 的 run 目录里（同机 App 读不到）。
+  # 没有它时，同机任意 App 连 127.0.0.1:8099 就能读订阅链接、规则和日志。
+  rm -f "$RUN/httpd.token"   # 由 panel_url 统一生成，单一真源
   # 必须 setsid 脱离当前会话：action.sh 退出后 SIGHUP 会带走普通后台子进程
   setsid $BB httpd -p 127.0.0.1:$PORT -h "$MODDIR/panel" >/dev/null 2>&1 &
   # 注意：busybox httpd 会 daemonize，$! 拿到的是立即退出的父进程，不能当 pid 用
@@ -75,7 +92,8 @@ else
     # 从端口反查真实监听进程，回写 pid 文件，供 TTL 守护精确关闭
     RPID=$(netstat -lntp 2>/dev/null | grep ":$PORT " | grep -v TIME_WAIT | sed -n 's/.* \([0-9]\{1,\}\)\/.*/\1/p' | head -n1)
     [ -n "$RPID" ] && echo "$RPID" > "$RUN/httpd.pid"
-    echo "面板已启动：http://127.0.0.1:$PORT/  (pid=$(cat "$RUN/httpd.pid" 2>/dev/null))"
+    echo "面板已启动：$(panel_url)  (pid=$(cat "$RUN/httpd.pid" 2>/dev/null))"
+    echo "（地址里的 ?t= 是面板令牌，缺了它接口一律 403；别把这条链接发给别人）"
     log "httpd 启动 pid=$(cat "$RUN/httpd.pid" 2>/dev/null)"
   else
     echo "面板启动失败，请查看日志"
@@ -98,5 +116,5 @@ sleep 1
 setsid sh "$MODDIR/bin/panel-ttl.sh" 7200 >/dev/null 2>&1 &
 
 : > "$RUN/httpd.active" 2>/dev/null
-am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/?v=$(date +%s)" >/dev/null 2>&1
+am start -a android.intent.action.VIEW -d "$(panel_url)" >/dev/null 2>&1
 echo "已在浏览器中打开面板"

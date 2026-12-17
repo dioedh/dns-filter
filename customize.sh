@@ -4,7 +4,7 @@ SKIPUNZIP=1
 
 [ "$ARCH" = "arm64" ] || abort "! 仅支持 arm64 设备，当前架构：$ARCH"
 
-unzip -o "$ZIPFILE" 'module.prop' 'action.sh' 'service.sh' 'boot.sh' 'zz-dnsfilter.sh' 'uninstall.sh' '使用说明.txt' 'bin/*' 'panel/*' 'config.default/*' -d "$MODPATH" >/dev/null 2>&1 \
+unzip -o "$ZIPFILE" 'module.prop' 'action.sh' 'service.sh' 'boot.sh' 'zz-dnsfilter.sh' 'uninstall.sh' 'verify.sh' '使用说明.txt' 'bin/*' 'panel/*' 'config.default/*' -d "$MODPATH" >/dev/null 2>&1 \
   || abort "! 解包失败，请检查 zip 完整性"
 
 # 清掉旧的 webroot：KernelSU/APatch 见到 webroot/index.html 就会在模块卡片上
@@ -13,7 +13,7 @@ unzip -o "$ZIPFILE" 'module.prop' 'action.sh' 'service.sh' 'boot.sh' 'zz-dnsfilt
 rm -rf "$MODPATH/webroot"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-for f in action.sh service.sh boot.sh zz-dnsfilter.sh uninstall.sh bin/rulec.sh bin/panel-ttl.sh panel/api.sh panel/cgi-bin/api; do
+for f in action.sh service.sh boot.sh zz-dnsfilter.sh uninstall.sh verify.sh bin/rulec.sh bin/panel-ttl.sh panel/api.sh panel/cgi-bin/api; do
   [ -f "$MODPATH/$f" ] && set_perm "$MODPATH/$f" 0 0 0755
 done
 
@@ -28,6 +28,7 @@ fi
 
 # 运行时数据目录与模块目录分离，模块升级不覆盖用户配置
 DATA=/data/adb/dns-filter
+umask 022   # 必须显式设：adb/su 侧 umask 常见 000，目录会直接建成 777
 mkdir -p "$DATA/config" "$DATA/rules" "$DATA/run" "$DATA/log"
 if [ ! -f "$DATA/config/switches.conf" ]; then
   cp -af "$MODPATH/config.default/." "$DATA/config/" 2>/dev/null
@@ -36,7 +37,7 @@ else
   ui_print "- 保留已有配置：$DATA/config"
 fi
 
-chmod 755 "$DATA" 2>/dev/null
+chmod 755 "$DATA" "$DATA/log" "$DATA/rules" 2>/dev/null
 chmod 700 "$DATA/run" 2>/dev/null
 chmod 644 "$DATA/config/"*.txt "$DATA/config/"*.conf "$DATA/config/"*.toml 2>/dev/null
 

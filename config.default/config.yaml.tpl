@@ -6,7 +6,6 @@ plugins:
     type: cache
     args:
       size: __CACHE_SIZE__
-      lazy_cache_ttl: 86400
 
   - tag: upstream
     type: forward

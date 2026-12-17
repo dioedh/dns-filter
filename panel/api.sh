@@ -14,6 +14,7 @@ LOG=/data/adb/dns-filter/log/dns-filter.log
 VER=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -1 | tr -d '\r')
 [ -n "$VER" ] || VER="-"
 
+umask 022   # 缓冲与临时文件一律 644，不要 666
 mkdir -p "$RUN/blob" "$RUL"
 
 # ---------- 工具 ----------
